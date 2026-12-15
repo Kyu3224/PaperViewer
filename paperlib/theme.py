@@ -9,6 +9,7 @@
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -158,9 +159,38 @@ def apply(root, dark=None):
 
 
 def zebra(tree):
-    """Soft alternating row stripes, Apple Music style."""
+    """Soft alternating row stripes, Apple Music style, with a visible
+    selection. In Tk 8.6 a tag's background beats the style's 'selected'
+    colour, so a striped row stayed striped (with white text) when
+    selected and the click looked ignored. The selected row's own tags are
+    swapped for a 'selrow' tag while it is selected."""
     tree.tag_configure("odd", background=P["stripe"])
     tree.tag_configure("even", background=P["bg"])
+    tree.tag_configure("selrow", background=P["accent"], foreground=P["on_accent"])
+    saved = {}                                   # item -> its own tags
+
+    def sync(_e=None):
+        sel = set(tree.selection())
+        for item in list(saved):
+            if item not in sel:
+                tags = saved.pop(item)
+                if tree.exists(item):
+                    tree.item(item, tags=tags)
+        for item in sel:
+            if item not in saved and tree.exists(item):
+                tags = tuple(t for t in tree.item(item, "tags") if t != "selrow")
+                saved[item] = tags
+                tree.item(item, tags=("selrow",))
+
+    def forget(_e=None):
+        # items were deleted/re-inserted (table reloaded): drop stale entries
+        for item in list(saved):
+            if not tree.exists(item):
+                saved.pop(item)
+            elif "selrow" not in tree.item(item, "tags"):
+                saved.pop(item)
+    tree.bind("<<TreeviewSelect>>", lambda e: (forget(), sync()), add="+")
+    tree._zebra_sync = lambda: (forget(), sync())
 
 
 # --------------------------------------------------------------------------
@@ -236,16 +266,112 @@ class RoundButton(tk.Canvas):
             self.command()
 
 
-def _seconds_since_mouse_down():
-    """macOS: seconds since the last left mouse-down anywhere (CoreGraphics)."""
+# Click diagnostics: a small local log, rotated (never leaves this Mac).
+_CLICK_LOG = os.path.expanduser("~/Library/Application Support/PaperLibrary/clicks.log")
+
+
+def clicklog(msg):
     try:
-        import ctypes
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        f = cg.CGEventSourceSecondsSinceLastEventType
-        f.restype, f.argtypes = ctypes.c_double, [ctypes.c_int32, ctypes.c_uint32]
-        return f(0, 1)          # combined session state, kCGEventLeftMouseDown
+        if os.path.exists(_CLICK_LOG) and os.path.getsize(_CLICK_LOG) > 512 * 1024:
+            os.replace(_CLICK_LOG, _CLICK_LOG + ".1")
+        with open(_CLICK_LOG, "a") as f:
+            f.write(f"{time.time():.3f} {msg}\n")
+    except OSError:
+        pass
+
+
+_cg_since = None
+
+
+def _since(event_type):
+    """macOS: seconds since the last event of a CoreGraphics type, anywhere."""
+    global _cg_since
+    try:
+        if _cg_since is None:
+            import ctypes
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            _cg_since = cg.CGEventSourceSecondsSinceLastEventType
+            _cg_since.restype = ctypes.c_double
+            _cg_since.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        return _cg_since(0, event_type)       # combined session state
     except Exception:
         return None
+
+
+def _seconds_since_mouse_down():
+    return _since(1)                          # kCGEventLeftMouseDown
+
+
+def _activated_by_mouse():
+    """True when the most recent user input before activation was a click
+    (not ⌘-Tab / a key) and recent."""
+    m = _seconds_since_mouse_down()
+    if m is None:
+        return False, "no CoreGraphics"
+    k = min(x for x in (_since(10), _since(12), 1e9) if x is not None)  # keyDown, flags
+    # Replay at the *current* pointer position, so only when the click was
+    # recent enough that the pointer is still where it clicked.
+    return (m < 0.9 and m < k), f"mouse={m:.2f}s key={k:.2f}s"
+
+
+# Two-set Korean layout -> the Latin key on the same physical key.
+_KO2LAT = dict(zip("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡㅃㅉㄸㄲㅆㅒㅖ",
+                   "qwertyuiopasdfghjklzxcvbnmQWERTOP"))
+# macOS virtual key codes (physical keys, independent of the input source)
+_VK2LAT = {0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x", 8: "c",
+           9: "v", 11: "b", 12: "q", 13: "w", 14: "e", 15: "r", 16: "y", 17: "t",
+           31: "o", 32: "u", 34: "i", 35: "p", 37: "l", 38: "j", 40: "k", 45: "n",
+           46: "m"}
+
+
+def _latin_key(e):
+    """Latin letter of the physical key pressed, whatever the input source."""
+    ks = e.keysym or ""
+    ch = e.char or ""
+    # The ⌘ key itself, other modifiers, and anything already Latin (Tk's own
+    # bindings handle those) are left alone. Only a Hangul character counts.
+    if ks.startswith(("Meta", "Shift", "Control", "Alt", "Option", "Super", "Caps")):
+        return None
+    if (len(ks) == 1 and ks.isascii()) or (len(ch) == 1 and ch.isascii()):
+        return None
+    for c in (ch, ks):
+        if len(c) == 1 and c in _KO2LAT:
+            return _KO2LAT[c].lower()
+    m = re.match(r"^U\+?([0-9A-Fa-f]{4,5})$", ks)
+    if m and chr(int(m.group(1), 16)) in _KO2LAT:
+        return _KO2LAT[chr(int(m.group(1), 16))].lower()
+    return None
+
+
+def enable_shortcuts_any_layout(root):
+    """⌘V/⌘C/⌘X/⌘A/⌘Z (and ⌘I etc.) also with the Korean input source on.
+    Tk matches shortcuts by the typed character, so with 한글 active ⌘V
+    arrives as ⌘ㅍ and nothing happens. Re-send it as the Latin shortcut."""
+    if sys.platform != "darwin":
+        return
+
+    def on_cmd_key(e):
+        letter = _latin_key(e)
+        if not letter:
+            return
+        clicklog(f"cmd-key keysym={e.keysym!r} char={e.char!r} keycode={e.keycode} -> {letter}")
+        w = e.widget
+        virt = {"v": "<<Paste>>", "c": "<<Copy>>", "x": "<<Cut>>", "z": "<<Undo>>",
+                "a": "<<SelectAll>>"}.get(letter)
+        try:
+            if virt and w.winfo_class() in ("Entry", "TEntry", "TCombobox", "Text",
+                                             "Spinbox", "TSpinbox"):
+                if letter == "a" and w.winfo_class() != "Text":
+                    w.select_range(0, "end"); w.icursor("end")
+                else:
+                    w.event_generate(virt)
+            else:
+                w.event_generate(f"<Command-{letter}>")
+        except tk.TclError:
+            return
+        return "break"
+
+    root.bind_all("<Command-KeyPress>", on_cmd_key, add="+")
 
 
 def enable_first_click(root):
@@ -257,7 +383,9 @@ def enable_first_click(root):
         return
     state = {"pending": False}
 
-    def real_press(_e):
+    def real_press(e):
+        if state["pending"]:
+            clicklog(f"tk delivered the click itself ({str(e.widget)[-30:]})")
         state["pending"] = False
 
     def replay(top, x, y):
@@ -269,8 +397,10 @@ def enable_first_click(root):
         except tk.TclError:                     # window closed meanwhile
             return
         if w is None:
+            clicklog("replay: nothing under the pointer")
             return
         lx, ly = x - w.winfo_rootx(), y - w.winfo_rooty()
+        clicklog(f"replay click on {str(w)[-30:]} at {lx},{ly}")
         w.event_generate("<ButtonPress-1>", x=lx, y=ly, rootx=x, rooty=y)
         w.event_generate("<ButtonRelease-1>", x=lx, y=ly, rootx=x, rooty=y)
 
@@ -278,13 +408,14 @@ def enable_first_click(root):
         # every window of the app: main window, Discover, dialogs
         if not isinstance(e.widget, (tk.Tk, tk.Toplevel)):
             return
-        since = _seconds_since_mouse_down()
-        if since is None or since > 0.4:        # keyboard (⌘-Tab) or Dock
+        ok, why = _activated_by_mouse()
+        clicklog(f"activate {e.widget} by_mouse={ok} ({why})")
+        if not ok:                              # keyboard (⌘-Tab) or Dock
             return
         top = e.widget
         x, y = top.winfo_pointerxy()
         state["pending"] = True
-        top.after(120, lambda: replay(top, x, y))
+        top.after(180, lambda: replay(top, x, y))
 
     root.bind_all("<Activate>", activated, add="+")
     root.bind_all("<ButtonPress-1>", real_press, add="+")
@@ -436,10 +567,13 @@ class Sidebar(tk.Frame):
             self.canvas.configure(cursor=cur)
 
     def _press(self, e):
+        clicklog(f"sidebar press y={e.y} -> {self._hit(e)[1]}")
         self._pressed = True
         self._click(e)
 
     def _release(self, e):
+        if not self._pressed:
+            clicklog(f"sidebar release without press y={e.y} -> {self._hit(e)[1]}")
         if not self._pressed:                   # press was lost: act now
             self._click(e)
         self._pressed = False

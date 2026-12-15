@@ -10,6 +10,7 @@ The UI is read/write for metadata, tags, notes and paper-to-paper relations,
 but never modifies the PDF files themselves.
 """
 
+import json
 import os
 import platform
 import queue
@@ -20,7 +21,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-from . import db, scanner, config, enrich, importer, discover, theme
+from . import db, scanner, config, enrich, importer, discover, theme, figures
 from .theme import RoundButton, Sidebar
 from .db import RELATION_KINDS
 
@@ -55,6 +56,20 @@ def open_path(path):
 
 
 _SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
+
+
+def local_state(path):
+    """'local' (on this Mac), 'cloud' (iCloud placeholder only) or 'missing'."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "missing"
+    return "cloud" if getattr(st, "st_flags", 0) & _SF_DATALESS else "local"
+
+
+LOCAL_MARK = {"local": "✓", "cloud": "☁", "missing": "!"}
+LOCAL_TEXT = {"local": "On this Mac", "cloud": "In iCloud only — downloads when opened",
+              "missing": "File missing"}
 
 
 def prefetch(path):
@@ -93,6 +108,7 @@ class App(ttk.Frame):
     def _build_style(self):
         theme.apply(self.winfo_toplevel())
         theme.enable_first_click(self.winfo_toplevel())
+        theme.enable_shortcuts_any_layout(self.winfo_toplevel())
         self.P = theme.P
 
     def _build_header(self, parent):
@@ -156,19 +172,20 @@ class App(ttk.Frame):
         self._libview = libview
         self._build_header(libview)
         tbl = ttk.Frame(libview, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
-        cols = ("title", "authors", "year", "cites", "category")
+        cols = ("loc", "title", "authors", "year", "cites", "category")
         self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
         # modest base widths (columns stretch): a wide table must not squeeze
         # the detail panel to nothing in a small window
-        headings = {"title": ("TITLE", 260), "authors": ("AUTHORS", 150),
+        headings = {"loc": ("", 30), "title": ("TITLE", 260), "authors": ("AUTHORS", 150),
                     "year": ("YEAR", 52), "cites": ("CITES", 58),
                     "category": ("CATEGORY", 110)}
         self._sort_state = {}
         for c, (label, w) in headings.items():
-            self.tree.heading(c, text=label, anchor="center" if c in ("year", "cites") else "w",
+            self.tree.heading(c, text=label,
+                              anchor="center" if c in ("year", "cites", "loc") else "w",
                               command=lambda c=c: self._sort_by(c))
-            anchor = "center" if c in ("year", "cites") else "w"
-            self.tree.column(c, width=w, minwidth=40, anchor=anchor,
+            anchor = "center" if c in ("year", "cites", "loc") else "w"
+            self.tree.column(c, width=w, minwidth=26 if c == "loc" else 40, anchor=anchor,
                              stretch=(c in ("title", "authors")))
         vsb = ttk.Scrollbar(tbl, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscroll=vsb.set)
@@ -176,8 +193,11 @@ class App(ttk.Frame):
         self.tree.tag_configure("missing", foreground=P["faint"])
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-        self.tree.bind("<Double-1>", lambda e: self.open_current_pdf())
+        self.tree.bind("<<TreeviewSelect>>", self._on_select, add="+")
+        # own double-click detection: lenient timing, same row (Tk's needs a
+        # fast, motionless pair and missed slower trackpad double-clicks)
+        self._last_row_press = (None, 0.0)
+        self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
         outer.add(mid, weight=3)
 
         # --- right: detail (can be hidden with ⌘I / View menu) ---
@@ -237,7 +257,10 @@ class App(ttk.Frame):
         self.hero_authors.pack(anchor="w", fill="x", pady=(6, 0))
         self.hero_meta = ttk.Label(wrap, text="", style="Panel.TLabel",
                                    foreground=self.P["accent"], font=theme.F["bold"])
-        self.hero_meta.pack(anchor="w", pady=(8, 14))
+        self.hero_meta.pack(anchor="w", pady=(8, 2))
+        self.local_var = tk.StringVar()
+        ttk.Label(wrap, textvariable=self.local_var, style="PanelMuted.TLabel",
+                  font=theme.F["small"]).pack(anchor="w", pady=(0, 14))
         wrap.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 40, 120))
                                             for w in (self.hero_title, self.hero_authors)])
 
@@ -440,7 +463,11 @@ class App(ttk.Frame):
 
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
+        root = self.lib.root
+        self._cloud_count = 0
         for i, p in enumerate(self.papers):
+            p["_loc"] = local_state(os.path.join(root, p["relpath"]))
+            self._cloud_count += p["_loc"] == "cloud"
             authors = ", ".join(p["authors"][:3])
             if len(p["authors"]) > 3:
                 authors += " et al."
@@ -448,8 +475,8 @@ class App(ttk.Frame):
             tags = ("odd" if i % 2 else "even",) + (("missing",) if p["missing"] else ())
             cites = p["citations"] if p["citations"] is not None else ""
             self.tree.insert("", "end", iid=str(p["id"]),
-                             values=(title, authors, p["year"] or "", cites,
-                                     p["category"]),
+                             values=(LOCAL_MARK[p["_loc"]], title, authors,
+                                     p["year"] or "", cites, p["category"]),
                              tags=tags)
 
     def _sort_by(self, col):
@@ -457,6 +484,8 @@ class App(ttk.Frame):
         self._sort_state = {col: not reverse}
 
         def key(p):
+            if col == "loc":
+                return p.get("_loc", "")
             if col == "title":
                 return (p["title"] or p["filename"]).lower()
             if col == "authors":
@@ -488,6 +517,31 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------
     # detail editor
+    def _tree_press(self, e):
+        row = self.tree.identify_row(e.y)
+        region = self.tree.identify_region(e.x, e.y)
+        now = time.monotonic()
+        last_row, last_t = self._last_row_press
+        theme.clicklog(f"paper press row={row} region={region} "
+                       f"sel={self.tree.selection()} dt={now - last_t:.2f}")
+        if row and row == last_row and now - last_t < 0.7:
+            self._last_row_press = (None, 0.0)
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            self.tree.focus(row)
+            self.after_idle(lambda: self._open_row(int(row)))
+            return
+        self._last_row_press = (row, now)
+        if row and row not in self.tree.selection():
+            # select right on press, without waiting for the class binding
+            self.tree.selection_set(row)
+            self.tree.focus(row)
+
+    def _open_row(self, pid):
+        if self.current_id != pid:
+            self.load_detail(pid)
+        self.open_current_pdf()
+
     def _on_select(self, _evt):
         # Coalesce rapid selection changes (arrow keys held down): only the
         # last row is loaded, once the UI is idle.
@@ -512,6 +566,7 @@ class App(ttk.Frame):
         self.hero_title.configure(text="Select a paper")
         self.hero_authors.configure(text="")
         self.hero_meta.configure(text="")
+        self.local_var.set("")
         for e in (self.d_title, self.d_authors, self.d_year, self.d_venue, self.d_doi,
                   self.d_tags):
             self._set_entry(e, "")
@@ -519,6 +574,19 @@ class App(ttk.Frame):
         self.rel_list.delete(0, "end")
         self.cite_var.set("Citations: —")
         self.src_var.set("")
+
+    def _show_local(self, pid, path, tries=0):
+        """'On this Mac' / 'In iCloud only' in the detail panel and the ✓/☁
+        column; re-checked for a while since selecting starts a download."""
+        if pid != self.current_id:
+            return
+        st = local_state(path)
+        self.local_var.set(("✓ " if st == "local" else "☁ " if st == "cloud" else "⚠ ")
+                           + LOCAL_TEXT[st])
+        if self.tree.exists(str(pid)) and self.tree.set(str(pid), "loc") != LOCAL_MARK[st]:
+            self.tree.set(str(pid), "loc", LOCAL_MARK[st])
+        if st == "cloud" and tries < 40:
+            self.after(1000, lambda: self._show_local(pid, path, tries + 1))
 
     def load_detail(self, pid):
         p = self.lib.get_paper(pid)
@@ -541,6 +609,7 @@ class App(ttk.Frame):
                  (p["venue"] or "")[:40] or None,
                  f"{p['citations']:,} citations" if p["citations"] is not None else None]
         self.hero_meta.configure(text="  ·  ".join(f for f in facts if f))
+        self._show_local(pid, p["abspath"])
         src = p["meta_source"] or "?"
         miss = "  ⚠ file missing" if p["missing"] else ""
         self.src_var.set(f"{p['filename']}  ·  metadata: {src}{miss}")
@@ -655,7 +724,9 @@ class App(ttk.Frame):
         self.count_var.set(
             f"{shown} papers" + (f" of {s['papers']}" if shown != s["papers"] else "")
             + f"  ·  {s['authors']} authors"
-            + (f"  ·  {s['missing']} missing" if s["missing"] else ""))
+            + (f"  ·  {s['missing']} missing" if s["missing"] else "")
+            + (f"  ·  ☁ {self._cloud_count} in iCloud only"
+               if getattr(self, "_cloud_count", 0) else ""))
 
     def rescan(self):
         """Scan in a worker thread; marshal progress to Tk through a queue.
@@ -893,6 +964,69 @@ class App(ttk.Frame):
             return
         self._refs_win = ReferencesWindow(self)
 
+    # ---- download indicator, top right over whichever view is shown ----
+    def _build_activity(self):
+        P = self.P
+        f = tk.Frame(self._mid, bg=P["panel"], highlightthickness=1,
+                     highlightbackground=P["sep"], padx=12, pady=8)
+        top = tk.Frame(f, bg=P["panel"]); top.pack(fill="x")
+        tk.Label(top, text="⬇", bg=P["panel"], fg=P["accent"],
+                 font=theme.F["bold"]).pack(side="left", padx=(0, 6))
+        self._act_title = tk.Label(top, text="", bg=P["panel"], fg=P["text"],
+                                   font=theme.F["bold"], anchor="w")
+        self._act_title.pack(side="left", fill="x", expand=True)
+        self._act_bar = ttk.Progressbar(f, length=260, mode="determinate", maximum=100)
+        self._act_bar.pack(fill="x", pady=(6, 3))
+        self._act_info = tk.Label(f, text="", bg=P["panel"], fg=P["muted"],
+                                  font=theme.F["small"], anchor="w")
+        self._act_info.pack(fill="x")
+        self._act = f
+        self._act_hide_job = None
+
+    def activity_start(self, title):
+        if not hasattr(self, "_act"):
+            self._build_activity()
+        if self._act_hide_job:
+            self.after_cancel(self._act_hide_job)
+            self._act_hide_job = None
+        t = " ".join((title or "paper").split())
+        self._act_title.configure(text=t if len(t) <= 46 else t[:45] + "…")
+        self._act_bar.stop()
+        self._act_bar.configure(mode="determinate", value=0)
+        self._act_info.configure(text="Starting download…")
+        self._act.place(relx=1.0, x=-18, y=62, anchor="ne")
+        self._act.lift()
+
+    def activity_bytes(self, got, total):
+        if not hasattr(self, "_act"):
+            return
+        mb = got / 2**20
+        if total:
+            pct = min(100, got * 100 / total)
+            self._act_bar.configure(mode="determinate", value=pct)
+            self._act_info.configure(text=f"{pct:.0f}%  ·  {mb:.1f} / {total / 2**20:.1f} MB")
+        else:                                    # size unknown: show bytes only
+            if str(self._act_bar.cget("mode")) != "indeterminate":
+                self._act_bar.configure(mode="indeterminate")
+                self._act_bar.start(12)
+            self._act_info.configure(text=f"{mb:.1f} MB downloaded")
+
+    def activity_phase(self, text):
+        if hasattr(self, "_act") and self._act.winfo_ismapped():
+            self._act_bar.stop()
+            self._act_bar.configure(mode="determinate", value=100)
+            self._act_info.configure(text=text)
+
+    def activity_done(self, text=None, delay=1800):
+        if not hasattr(self, "_act"):
+            return
+        self._act_bar.stop()
+        if text:
+            self._act_info.configure(text=text)
+        if self._act_hide_job:
+            self.after_cancel(self._act_hide_job)
+        self._act_hide_job = self.after(delay, self._act.place_forget)
+
     # ---- views in the middle area: library list / Discover / Add paper ----
     def _show_view(self, name):
         views = {"library": self._libview, "discover": self._discover_view,
@@ -909,14 +1043,18 @@ class App(ttk.Frame):
         if self._view != "library":
             self._show_view("library")
 
-    def add_from_url(self, url=None):
+    def discover_dl(self, key, text):
+        if key and self._discover_view is not None:
+            self._discover_view.set_dl_status(key, text)
+
+    def add_from_url(self, url=None, title=None, key=None):
         """Add a paper from a link, inside the main window (no extra window)."""
         if self._add_view is not None:
             self._add_view.discard()
             self._add_view.destroy()
         else:
             self._add_return = self._view
-        self._add_view = AddPaperView(self._mid, self, url=url)
+        self._add_view = AddPaperView(self._mid, self, url=url, title_hint=title, key=key)
         self._show_view("add")
         self.side.select("add")
 
@@ -941,6 +1079,8 @@ class App(ttk.Frame):
         self.side.select("discover")
         if self._discover_view is None:
             self._discover_view = DiscoverView(self._mid, self)
+        elif self._view != "discover":
+            self._discover_view.reload()       # downloaded marks may have changed
         self._show_view("discover")
 
     def set_openalex_key(self):
@@ -983,11 +1123,13 @@ class AddPaperView(ttk.Frame):
     the user confirms title / category / file name before anything is filed.
     """
 
-    def __init__(self, parent, app, url=None):
+    def __init__(self, parent, app, url=None, title_hint=None, key=None):
         super().__init__(parent)
         self.app = app
         self.pending = None
         self._prefill = url
+        self._title_hint = title_hint
+        self._key = key                    # Discover row (arXiv id) being added
 
         head = ttk.Frame(self, padding=(24, 18, 18, 14)); head.pack(fill="x")
         ttk.Label(head, text="Add Paper", style="H1.TLabel").pack(anchor="w")
@@ -1064,12 +1206,22 @@ class AddPaperView(ttk.Frame):
         self.save_btn.config(state="disabled")
         q = queue.Queue()
         app = self.app
+        hint = self._title_hint or importer._url_filename(importer.normalize_url(url))
+        app.activity_start(hint)
 
         def worker():
             try:
                 wl = db.Library(app.lib.db_path, app.lib.root)
                 try:
-                    p = importer.fetch(url, wl, progress=lambda m: q.put(("msg", m)))
+                    last = [0.0]
+
+                    def on_bytes(got, total):
+                        now = time.time()
+                        if now - last[0] > 0.1 or (total and got >= total):
+                            last[0] = now
+                            q.put(("bytes", (got, total)))
+                    p = importer.fetch(url, wl, progress=lambda m: q.put(("msg", m)),
+                                       bytes_progress=on_bytes)
                 finally:
                     wl.close()
                 q.put(("ok", p))
@@ -1079,25 +1231,41 @@ class AddPaperView(ttk.Frame):
                 q.put(("err", f"{type(e).__name__}: {e}"))
 
         def poll():
+            key = self._key
+            if not self.winfo_exists():          # cancelled: indicator goes away
+                app.activity_done(delay=0)
+                app.discover_dl(key, None)
+                return
             try:
                 while True:
                     kind, val = q.get_nowait()
-                    if kind == "msg":
+                    if kind == "bytes":
+                        app.activity_bytes(*val)
+                        got, total = val
+                        app.discover_dl(key, f"⬇ {got * 100 // total}%" if total
+                                        else f"⬇ {got / 2**20:.1f} MB")
+                    elif kind == "msg":
                         self.status.set(val)
+                        if not val.startswith("Downloading"):
+                            app.activity_phase(val)
+                            app.discover_dl(key, "⬇ Reading…")
                     elif kind == "ok":
+                        app.activity_done("✓ Downloaded — confirm the category to file it")
+                        app.discover_dl(key, "⬇ Confirm")
                         self._show(val)
                         return
                     else:
+                        app.activity_done("⚠ " + val, delay=4000)
+                        app.discover_dl(key, "⚠ Failed")
                         self.status.set("⚠ " + val)
                         self.fetch_btn.config(state="normal")
                         return
             except queue.Empty:
                 pass
-            if self.winfo_exists():
-                self.after(120, poll)
+            app.after(120, poll)
 
         threading.Thread(target=worker, daemon=True).start()
-        self.after(120, poll)
+        app.after(120, poll)
 
     def _show(self, p):
         if not self.winfo_exists():
@@ -1161,6 +1329,7 @@ class AddPaperView(ttk.Frame):
         self.app.status_var.set(f"Added to {p.category}/")
 
     def discard(self):
+        self.app.discover_dl(self._key, None)
         if self.pending:
             importer.discard(self.pending)
             self.pending = None
@@ -1175,6 +1344,7 @@ class DiscoverView(ttk.Frame):
 
     PERIODS = [("3 months", 3), ("6 months", 6), ("12 months", 12), ("24 months", 24)]
     SORTS = [("Newest", "newest"), ("Closest to my library", "relevant")]
+    SHOWS = ("All papers", "Not downloaded")
 
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -1196,6 +1366,12 @@ class DiscoverView(ttk.Frame):
         self.period = tk.StringVar(value=self.lib.get_meta("discover_period", "6 months"))
         ttk.Combobox(btns, textvariable=self.period, state="readonly", width=9,
                      values=[p for p, _ in self.PERIODS]).pack(side="left", padx=3)
+        self.show = tk.StringVar(value=self.lib.get_meta("discover_show", "All papers"))
+        shb = ttk.Combobox(btns, textvariable=self.show, state="readonly", width=15,
+                           values=list(self.SHOWS))
+        shb.pack(side="left", padx=3)
+        shb.bind("<<ComboboxSelected>>", lambda e: (
+            self.lib.set_meta("discover_show", self.show.get()), self.reload()))
         self.sort = tk.StringVar(value="Newest")
         sb = ttk.Combobox(btns, textvariable=self.sort, state="readonly", width=18,
                           values=[s for s, _ in self.SORTS])
@@ -1203,74 +1379,120 @@ class DiscoverView(ttk.Frame):
         sb.bind("<<ComboboxSelected>>", lambda e: self.reload())
         RoundButton(btns, "↻ Refresh", command=self.refresh,
                     tooltip="Fetch recent papers from arXiv").pack(side="left", padx=3)
+        # shown only while the Following panel is collapsed
+        self._show_follow_btn = RoundButton(btns, "☰ Following", command=self._toggle_follow_pane,
+                                            tooltip="Show the Following list")
 
         pw = ttk.Panedwindow(self, orient="horizontal")
         pw.pack(fill="both", expand=True, padx=(16, 0))
         # left: follows
         left = ttk.Frame(pw, width=250)
-        ttk.Label(left, text="FOLLOWING", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        lh = ttk.Frame(left); lh.pack(fill="x", pady=(0, 4))
+        ttk.Label(lh, text="FOLLOWING", style="Section.TLabel").pack(side="left")
+        RoundButton(lh, "‹", command=self._toggle_follow_pane, height=22, padx=8,
+                    font=theme.F["small"], tooltip="Collapse the Following list"
+                    ).pack(side="right")
+        # add someone: a name, or a Google Scholar profile link (no pop-up)
+        addrow = ttk.Frame(left); addrow.pack(side="bottom", fill="x", pady=(6, 8))
+        self.follow_var = tk.StringVar()
+        fe = ttk.Entry(addrow, textvariable=self.follow_var)
+        fe.pack(side="left", fill="x", expand=True)
+        fe.bind("<Return>", lambda e: self._add_follow())
+        RoundButton(addrow, "+ Add", command=self._add_follow, height=26, padx=10,
+                    font=theme.F["small"], tooltip="Follow: a name or a Google Scholar link"
+                    ).pack(side="left", padx=(6, 0))
+        ttk.Label(left, text="Add: name or Google Scholar profile link\n"
+                  "Double-click: follow / pause  ·  ✓ on  ○ paused  🎓 Scholar",
+                  style="Sub.TLabel", font=theme.F["small"]).pack(side="bottom", fill="x")
+        rb = ttk.Frame(left); rb.pack(side="bottom", fill="x", pady=(4, 2))
+        RoundButton(rb, "Remove", command=self._remove_follow, height=24, padx=10,
+                    font=theme.F["small"]).pack(side="left")
+        RoundButton(rb, "Collapse all", command=lambda: self._expand_all(False), height=24,
+                    padx=10, font=theme.F["small"]).pack(side="left", padx=4)
+        RoundButton(rb, "Expand all", command=lambda: self._expand_all(True), height=24,
+                    padx=10, font=theme.F["small"]).pack(side="left")
         self.ftree = ttk.Treeview(left, show="tree", selectmode="browse")
         self.ftree.pack(fill="both", expand=True)
         self.ftree.bind("<<TreeviewSelect>>", lambda e: self.reload())
         self.ftree.bind("<Double-1>", self._toggle_follow)
-        fb = ttk.Frame(left); fb.pack(fill="x", pady=(6, 2))
-        RoundButton(fb, "+ Follow", command=self._add_follow, height=26, padx=10,
-                    font=theme.F["small"]).pack(side="left")
-        RoundButton(fb, "Remove", command=self._remove_follow, height=26, padx=10,
-                    font=theme.F["small"]).pack(side="left", padx=4)
-        ttk.Label(left, text="Double-click: follow / pause\n✓ followed  ○ paused  + suggested",
-                  style="Sub.TLabel", font=theme.F["small"]).pack(fill="x", pady=(2, 8))
+        self.ftree.bind("<<TreeviewOpen>>", lambda e: self.after_idle(self._save_open))
+        self.ftree.bind("<<TreeviewClose>>", lambda e: self.after_idle(self._save_open))
+        self._pw, self._left = pw, left
         pw.add(left, weight=0)
         # right: works
         right = ttk.Frame(pw, padding=(12, 0, 0, 0))
-        cols = ("title", "who", "date", "cat")
-        tf = ttk.Frame(right); tf.pack(side="top", fill="both", expand=True)
+        cols = ("st", "title", "who", "date", "cat")
+        # table on top, preview (title + main figure) below; draggable split
+        vpw = ttk.Panedwindow(right, orient="vertical"); vpw.pack(fill="both", expand=True)
+        tf = ttk.Frame(vpw)
+        vpw.add(tf, weight=2)
         self.wtree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse")
         theme.zebra(self.wtree)
-        for c, (label, w) in {"title": ("TITLE", 380), "who": ("FOLLOWED", 150),
-                              "date": ("DATE", 86), "cat": ("ARXIV", 64)}.items():
-            self.wtree.heading(c, text=label, anchor="center" if c in ("date", "cat") else "w")
-            self.wtree.column(c, width=w, minwidth=40,
-                              anchor="center" if c in ("date", "cat") else "w",
+        for c, (label, w) in {"st": ("", 92), "title": ("TITLE", 360),
+                              "who": ("FOLLOWED", 140), "date": ("DATE", 86),
+                              "cat": ("ARXIV", 64)}.items():
+            mid = c in ("date", "cat")
+            self.wtree.heading(c, text=label, anchor="center" if mid else "w")
+            self.wtree.column(c, width=w, minwidth=40, anchor="center" if mid else "w",
                               stretch=(c in ("title", "who")))
+        self.wtree.tag_configure("owned", foreground=theme.P["muted"])
+        self._dl = {}                              # arxiv_id -> "⬇ 42%" while downloading
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.wtree.yview)
         self.wtree.configure(yscroll=vsb.set)
         self.wtree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
-        self.wtree.bind("<<TreeviewSelect>>", self._on_work_soon)
+        self.wtree.bind("<<TreeviewSelect>>", self._on_work_soon, add="+")
         self.wtree.bind("<ButtonPress-1>", self._note_press, add="+")
         self.wtree.bind("<Double-1>", self._double)
-        # selected paper: title, authors, abstract, actions
-        # fixed height: a different abstract length must not resize (and so
-        # fully re-layout) the 300+ row table on every click
-        card = ttk.Frame(right, padding=(4, 10, 12, 12), height=230)
-        card.pack(fill="x")
-        card.pack_propagate(False)
-        # one read-only Text widget instead of three wrapping labels: Text
-        # wraps lazily and updates far faster than re-measured labels
+        # selected paper: title + authors, then its main figure (the abstract
+        # is only shown when no figure can be found)
         P = theme.P
-        self.card_text = tk.Text(card, wrap="word", height=6, bd=0, highlightthickness=0,
+        card = ttk.Frame(vpw, padding=(4, 10, 12, 12))
+        vpw.add(card, weight=3)
+        self._vpw = vpw
+        wb = ttk.Frame(card); wb.pack(side="bottom", fill="x", pady=(8, 0))
+        self._new_btns = [RoundButton(wb, "＋ Add to library", command=self._add_to_library,
+                                      kind="accent"),
+                          RoundButton(wb, "Open page", command=self._open_page)]
+        self._own_btns = [RoundButton(wb, "Open PDF", command=self._open_owned, kind="accent"),
+                          RoundButton(wb, "Show in library", command=self._show_owned),
+                          RoundButton(wb, "Open page", command=self._open_page)]
+        self._btn_mode = None
+        self._set_buttons(False)
+        self.fig_note = tk.StringVar()
+        ttk.Label(wb, textvariable=self.fig_note, style="Sub.TLabel",
+                  font=theme.F["small"]).pack(side="right")
+        # Text, not wrapping labels: it wraps lazily and updates quickly
+        self.card_text = tk.Text(card, wrap="word", height=3, bd=0, highlightthickness=0,
                                  padx=0, pady=0, bg=P["bg"], fg=P["text"], cursor="arrow",
                                  font=theme.F["body"], takefocus=0)
-        self.card_text.tag_configure("title", font=theme.F["h2"], spacing3=4)
-        self.card_text.tag_configure("authors", foreground=P["muted"], spacing3=8)
-        self.card_text.pack(fill="both", expand=True)
+        self.card_text.tag_configure("title", font=theme.F["h2"], spacing3=3)
+        self.card_text.tag_configure("authors", foreground=P["muted"])
+        self.card_text.tag_configure("abstract", spacing1=8)
+        self.card_text.pack(side="top", fill="x")
+        self.fig_box = tk.Frame(card, bg=P["bg"])
+        self.fig_box.pack(side="top", fill="both", expand=True, pady=(8, 0))
+        self.fig_label = tk.Label(self.fig_box, bg=P["bg"], fg=P["muted"], bd=0,
+                                  font=theme.F["body"])
+        self.fig_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.fig_box.bind("<Configure>", self._fig_resized)
+        self._fig = {"id": None, "path": None, "img": None, "size": None}
+        self._fig_q = queue.Queue()
+        self._fig_inflight = set()
+        self._fig_job = self._fig_resize_job = None
         self._set_card("Select a paper", "", "")
-        wb = ttk.Frame(card)
-        wb.pack(anchor="w", side="bottom", fill="x", before=self.card_text, pady=(6, 0))
-        RoundButton(wb, "＋ Add to library", command=self._add_to_library,
-                    kind="accent").pack(side="left")
-        RoundButton(wb, "Open page", command=self._open_page).pack(side="left", padx=6)
+        self.after(80, lambda: vpw.sashpos(0, int(vpw.winfo_height() * 0.42)))
         pw.add(right, weight=1)
 
         self.populate_follows()
         self.reload()
+        if self.lib.get_meta("discover_follow_hidden") == "1":
+            self.after(50, lambda: self._toggle_follow_pane(save=False))
         if self.lib.get_meta("discover_refreshed") is None:
             self.after(200, self.refresh)        # first open: fetch automatically
         else:
             ago = (time.time() - float(self.lib.get_meta("discover_refreshed"))) / 3600
-            self.status.set(f"{len(self.rows)} papers not in your library  ·  "
-                            f"updated {ago:.0f} h ago")
+            self.status.set(self.status.get() + f"  ·  updated {ago:.0f} h ago")
 
     # ---- follows panel ----
     def populate_follows(self):
@@ -1278,17 +1500,24 @@ class DiscoverView(ttk.Frame):
         self.ftree.delete(*self.ftree.get_children())
         self.ftree.insert("", "end", iid="all", text="Everyone you follow", open=True)
         groups = {}
+        opened = set(json.loads(self.lib.get_meta("discover_open_groups", "[]") or "[]"))
+        counts = {}
+        for f in discover.follows(self.lib):
+            counts[f["grp"]] = counts.get(f["grp"], 0) + 1
         for f in discover.follows(self.lib):
             g = groups.get(f["grp"])
             if g is None:
-                g = groups[f["grp"]] = self.ftree.insert("", "end", iid=f"g::{f['grp']}",
-                                                         text=f["grp"], open=True)
+                iid = f"g::{f['grp']}"
+                g = groups[f["grp"]] = self.ftree.insert(
+                    "", "end", iid=iid, text=f"{f['grp']}  ({counts[f['grp']]})",
+                    open=iid in opened)                 # collapsed unless opened
             mark = "✓" if f["enabled"] else "○"
-            self.ftree.insert(g, "end", iid=f"f::{f['id']}", text=f"{mark} {f['name']}")
+            gs = "  🎓" if f.get("scholar_id") else ""
+            self.ftree.insert(g, "end", iid=f"f::{f['id']}", text=f"{mark} {f['name']}{gs}")
         sugg = discover.library_author_suggestions(self.lib)
         if sugg:
             g = self.ftree.insert("", "end", iid="sugg", text="Suggested from your library",
-                                  open=False)
+                                  open="sugg" in opened)
             for name, n in sugg:
                 self.ftree.insert(g, "end", iid=f"s::{name}", text=f"+ {name} ({n} papers)")
         if sel and self.ftree.exists(sel[0]):
@@ -1321,15 +1550,84 @@ class DiscoverView(ttk.Frame):
         self.reload()
 
     def _add_follow(self):
-        name = simpledialog.askstring("Follow someone",
-                                      "Researcher name (as on their papers):", parent=self)
-        if not name or not name.strip():
+        text = self.follow_var.get().strip()
+        if not text:
+            self.status.set("Type a name or paste a Google Scholar profile link below "
+                            "the Following list.")
             return
-        grp = simpledialog.askstring("Group", "Group label (e.g. a lab name):",
-                                     initialvalue="Custom", parent=self) or "Custom"
-        discover.add_follow(self.lib, name, grp)
+        if discover.scholar_id_from(text) is None:
+            if "://" in text:
+                self.status.set("⚠ Only Google Scholar profile links (…/citations?user=…) "
+                                "or plain names can be followed.")
+                return
+            discover.add_follow(self.lib, text, "Custom")
+            self._followed(text, "Custom")
+            return
+        self.status.set("Reading the Google Scholar profile…")
+        q = queue.Queue()
+
+        def work():
+            try:
+                q.put(("ok", discover.scholar_profile(text)))
+            except discover.DiscoverError as e:
+                q.put(("err", str(e)))
+            except Exception as e:
+                q.put(("err", f"{type(e).__name__}: {e}"))
+
+        def poll():
+            try:
+                kind, val = q.get_nowait()
+            except queue.Empty:
+                if self.winfo_exists():
+                    self.after(150, poll)
+                return
+            if kind == "err":
+                self.status.set("⚠ " + val)
+                return
+            grp = discover.short_affiliation(val["affiliation"]) or "Google Scholar"
+            discover.add_follow(self.lib, val["name"], grp, val["scholar_id"],
+                                val["affiliation"])
+            self._followed(val["name"], grp)
+        threading.Thread(target=work, daemon=True).start()
+        self.after(150, poll)
+
+    def _followed(self, name, grp):
+        self.follow_var.set("")
+        row = self.lib.conn.execute("SELECT id, grp FROM discover_follow WHERE name=? "
+                                    "COLLATE NOCASE", (name,)).fetchone()
+        if row:                                  # open its group so it is visible
+            opened = set(json.loads(self.lib.get_meta("discover_open_groups", "[]") or "[]"))
+            opened.add(f"g::{row[1]}")
+            self.lib.set_meta("discover_open_groups", json.dumps(sorted(opened)))
+            self.lib.conn.commit()
         self.populate_follows()
-        self.status.set(f"Following {name.strip()} — Refresh to fetch their papers.")
+        if row and self.ftree.exists(f"f::{row[0]}"):
+            self.ftree.see(f"f::{row[0]}")
+        self.status.set(f"Following {name} ({row[1] if row else grp}) — ↻ Refresh to "
+                        f"fetch their papers.")
+
+    def _save_open(self):
+        opened = [i for i in self.ftree.get_children("") if self.ftree.item(i, "open")]
+        self.lib.set_meta("discover_open_groups", json.dumps(opened))
+        self.lib.conn.commit()
+
+    def _expand_all(self, flag):
+        for i in self.ftree.get_children(""):
+            if self.ftree.get_children(i):
+                self.ftree.item(i, open=flag)
+        self._save_open()
+
+    def _toggle_follow_pane(self, save=True):
+        shown = str(self._left) in map(str, self._pw.panes())
+        if shown:
+            self._pw.forget(self._left)
+            self._show_follow_btn.pack(side="left", padx=3)
+        else:
+            self._pw.insert(0, self._left, weight=0)
+            self._show_follow_btn.pack_forget()
+        if save:
+            self.lib.set_meta("discover_follow_hidden", "1" if shown else "0")
+            self.lib.conn.commit()
 
     def _remove_follow(self):
         ids = self._selected_follow_ids()
@@ -1342,32 +1640,185 @@ class DiscoverView(ttk.Frame):
         self.reload()
 
     # ---- works ----
+    def _status_text(self, r):
+        if r["arxiv_id"] in self._dl:
+            return self._dl[r["arxiv_id"]]
+        if not r.get("owned"):
+            return ""
+        p = self.lib.get_paper(r["owned"])
+        st = local_state(p["abspath"]) if p else "missing"
+        return {"local": "✓ On Mac", "cloud": "☁ iCloud", "missing": "✓ In library"}[st]
+
     def reload(self):
         key = dict(self.SORTS).get(self.sort.get(), "newest")
-        self.rows = discover.recommendations(self.lib, self._selected_follow_ids(), key)
+        cur = self._current()
+        keep = cur["arxiv_id"] if cur else None
+        self.rows = discover.recommendations(self.lib, self._selected_follow_ids(), key,
+                                             include_owned=self.show.get() == "All papers")
         names = {f["id"]: f["name"] for f in discover.follows(self.lib)}
         self.wtree.delete(*self.wtree.get_children())
         for i, r in enumerate(self.rows[:1000]):
             who = ", ".join(names[x] for x in r["followed"] if x in names)
-            self.wtree.insert("", "end", iid=str(i), tags=("odd" if i % 2 else "even",),
-                              values=(r["title"], who, r["pub_date"] or "",
-                                      r["category"] or ""))
+            tags = ("odd" if i % 2 else "even",) + (("owned",) if r.get("owned") else ())
+            self.wtree.insert("", "end", iid=str(i), tags=tags,
+                              values=(self._status_text(r), r["title"], who,
+                                      r["pub_date"] or "", r["category"] or ""))
+            if r["arxiv_id"] == keep:
+                self.wtree.selection_set(str(i))
+                self.wtree.see(str(i))
         if self.rows or self.lib.get_meta("discover_refreshed"):
-            self.status.set(f"{len(self.rows)} papers not in your library")
+            owned = sum(1 for r in self.rows if r.get("owned"))
+            self.status.set(f"{len(self.rows)} papers" +
+                            (f"  ·  {owned} already in your library" if owned else ""))
+
+    def set_dl_status(self, aid, text):
+        """Download progress for a row ('⬇ 42%'); None clears it."""
+        if text:
+            self._dl[aid] = text
+        else:
+            self._dl.pop(aid, None)
+        for i, r in enumerate(self.rows[:1000]):
+            if r["arxiv_id"] == aid and self.wtree.exists(str(i)):
+                self.wtree.set(str(i), "st", self._status_text(r))
+                break
+
+    def _set_buttons(self, owned):
+        if self._btn_mode == owned:
+            return
+        self._btn_mode = owned
+        for b in self._new_btns + self._own_btns:
+            b.pack_forget()
+        for i, b in enumerate(self._own_btns if owned else self._new_btns):
+            b.pack(side="left", padx=(0 if i == 0 else 6, 0))
+
+    def _open_owned(self):
+        r = self._current()
+        p = self.lib.get_paper(r["owned"]) if r and r.get("owned") else None
+        if p:
+            open_path(p["abspath"])
+
+    def _show_owned(self):
+        r = self._current()
+        if r and r.get("owned"):
+            self.app.goto_paper(r["owned"])
 
     def _current(self):
         sel = self.wtree.selection()
         return self.rows[int(sel[0])] if sel else None
 
-    def _set_card(self, title, authors, summary):
+    def _set_card(self, title, authors, summary=""):
         t = self.card_text
         t.configure(state="normal")
         t.delete("1.0", "end")
         t.insert("end", title + "\n", "title")
         if authors:
-            t.insert("end", authors + "\n", "authors")
-        t.insert("end", summary)
-        t.configure(state="disabled")
+            t.insert("end", authors, "authors")
+        if summary:
+            t.insert("end", "\n" + summary, "abstract")
+        t.configure(state="disabled", height=12 if summary else 3)
+
+    # ---- main figure preview ----
+    def _show_figure(self, r):
+        aid = r["arxiv_id"]
+        self._fig.update(id=aid, path=None, img=None, size=None)
+        self.fig_label.configure(image="", text="")
+        c = figures.cached(aid)
+        if c:
+            self._fig["path"] = c
+            self._render_fig()
+            self.fig_note.set("")
+        elif c == "":
+            self._no_figure(r)
+        else:
+            self.fig_label.configure(text="Loading figure…")
+            self.fig_note.set("")
+            if self._fig_job:
+                self.after_cancel(self._fig_job)
+            # wait a moment so arrow-key scrolling doesn't hit arXiv per row
+            self._fig_job = self.after(250, lambda: self._start_fig(r))
+        self._prefetch_neighbours()
+
+    def _start_fig(self, r, quiet=False):
+        self._fig_job = None
+        aid = r["arxiv_id"]
+        if aid in self._fig_inflight or (not quiet and self._fig["id"] != aid):
+            return
+        self._fig_inflight.add(aid)
+        q = self._fig_q
+
+        def work():
+            try:
+                q.put((aid, figures.fetch(aid, r["pdf_url"])))
+            except Exception:
+                q.put((aid, ""))
+        threading.Thread(target=work, daemon=True).start()
+        if not getattr(self, "_fig_polling", False):
+            self._fig_polling = True
+            self.after(100, self._poll_fig)
+
+    def _poll_fig(self):
+        try:
+            while True:
+                aid, path = self._fig_q.get_nowait()
+                self._fig_inflight.discard(aid)
+                if aid == self._fig["id"]:
+                    if path:
+                        self._fig["path"] = path
+                        self._render_fig()
+                    else:
+                        r = self._current()
+                        if r and r["arxiv_id"] == aid:
+                            self._no_figure(r)
+        except queue.Empty:
+            pass
+        if self._fig_inflight and self.winfo_exists():
+            self.after(100, self._poll_fig)
+        else:
+            self._fig_polling = False
+
+    def _prefetch_neighbours(self):
+        """Fetch the next two rows' figures in the background (one at a time)."""
+        sel = self.wtree.selection()
+        if not sel or self._fig_inflight:
+            return
+        i = int(sel[0])
+        for j in (i + 1, i + 2):
+            if j < len(self.rows) and figures.cached(self.rows[j]["arxiv_id"]) is None:
+                self.after(600, lambda r=self.rows[j]: self._start_fig(r, quiet=True))
+                return
+
+    def _render_fig(self):
+        path = self._fig["path"]
+        w, h = self.fig_box.winfo_width(), self.fig_box.winfo_height()
+        if not path or w < 40 or h < 40:
+            return
+        if self._fig["size"] == (w, h):
+            return
+        cache = self.__dict__.setdefault("_img_cache", {})
+        try:
+            img = cache.get((path, w, h))
+            if img is None:
+                img = tk.PhotoImage(data=figures.scaled_png_b64(path, w - 4, h - 4))
+                cache[(path, w, h)] = img
+                if len(cache) > 40:                 # small LRU-ish bound
+                    cache.pop(next(iter(cache)))
+        except Exception:
+            self.fig_label.configure(image="", text="Could not show the figure")
+            return
+        self._fig.update(img=img, size=(w, h))      # keep a reference
+        self.fig_label.configure(image=img, text="")
+
+    def _fig_resized(self, _e):
+        if self._fig_resize_job:
+            self.after_cancel(self._fig_resize_job)
+        self._fig_resize_job = self.after(120, self._render_fig)
+
+    def _no_figure(self, r):
+        self.fig_label.configure(image="", text="")
+        self.fig_note.set("No figure found — showing the abstract")
+        a = r["authors"] or ""
+        summ = " ".join((r.get("summary") or "").split())
+        self._set_card(r["title"], a[:250] + ("…" if len(a) > 250 else ""), summ[:1200])
 
     def _note_press(self, e):
         self._cur_press_row = self.wtree.identify_row(e.y)
@@ -1392,8 +1843,9 @@ class DiscoverView(ttk.Frame):
         if r:
             a = r["authors"] or ""
             summ = " ".join((r.get("summary") or "").split())
-            self._set_card(r["title"], a[:250] + ("…" if len(a) > 250 else ""),
-                           summ[:900] + ("…" if len(summ) > 900 else ""))
+            self._set_card(r["title"], a[:250] + ("…" if len(a) > 250 else ""))
+            self._set_buttons(bool(r.get("owned")))
+            self._show_figure(r)
 
     def _open_page(self):
         r = self._current()
@@ -1405,7 +1857,11 @@ class DiscoverView(ttk.Frame):
         r = self._current()
         if not r:
             return
-        self.app.add_from_url(r["pdf_url"] or r["abs_url"])
+        if r.get("owned"):
+            self._show_owned()
+            return
+        self.app.add_from_url(r["pdf_url"] or r["abs_url"], title=r["title"],
+                              key=r["arxiv_id"])
 
     def refresh(self):
         if getattr(self, "_busy", False):

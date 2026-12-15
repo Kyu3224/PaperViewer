@@ -36,6 +36,11 @@ rm -rf "$WORK" "$OUT"
     launcher.py
 
 APP="$OUT/PaperLibrary.app"
+# Opt out of App Nap: when the app sits in the background macOS throttles
+# its event loop, and coming back to it (activation + first click) lagged by
+# up to ~2 s in click logs.
+/usr/libexec/PlistBuddy -c "Add :NSAppSleepDisabled bool true" "$APP/Contents/Info.plist" \
+    2>/dev/null || /usr/libexec/PlistBuddy -c "Set :NSAppSleepDisabled true" "$APP/Contents/Info.plist"
 # Strip detritus and ad-hoc sign while still outside iCloud.
 find "$APP" \( -name '.DS_Store' -o -name '._*' \) -delete 2>/dev/null || true
 xattr -cr "$APP" || true

@@ -11,6 +11,7 @@
 * Papers already in the library (same arXiv id or title) are hidden.
 """
 
+import html
 import json
 import re
 import ssl
@@ -86,6 +87,11 @@ class DiscoverError(Exception):
 
 def init(lib):
     lib.conn.executescript(SCHEMA)
+    cols = {r[1] for r in lib.conn.execute("PRAGMA table_info(discover_follow)")}
+    if "scholar_id" not in cols:
+        lib.conn.execute("ALTER TABLE discover_follow ADD COLUMN scholar_id TEXT")
+    if "affiliation" not in cols:
+        lib.conn.execute("ALTER TABLE discover_follow ADD COLUMN affiliation TEXT")
     if lib.get_meta("discover_seeded") != "1":
         for name, grp in DEFAULT_FOLLOWS:
             lib.conn.execute("INSERT OR IGNORE INTO discover_follow(name, grp) VALUES (?,?)",
@@ -102,10 +108,92 @@ def follows(lib):
         "SELECT * FROM discover_follow ORDER BY grp COLLATE NOCASE, name COLLATE NOCASE")]
 
 
-def add_follow(lib, name, grp="Custom"):
-    lib.conn.execute("INSERT OR IGNORE INTO discover_follow(name, grp) VALUES (?,?)",
-                     (name.strip(), (grp or "").strip() or "Custom"))
+def add_follow(lib, name, grp="Custom", scholar_id=None, affiliation=None):
+    """Add (or, if the name is already followed, update) a person."""
+    name = name.strip()
+    grp = (grp or "").strip() or "Custom"
+    row = lib.conn.execute("SELECT id FROM discover_follow WHERE name=? COLLATE NOCASE",
+                           (name,)).fetchone()
+    if row:
+        lib.conn.execute("UPDATE discover_follow SET enabled=1, "
+                         "scholar_id=COALESCE(?, scholar_id), "
+                         "affiliation=COALESCE(?, affiliation) WHERE id=?",
+                         (scholar_id, affiliation, row[0]))
+    else:
+        lib.conn.execute("INSERT INTO discover_follow(name, grp, scholar_id, affiliation) "
+                         "VALUES (?,?,?,?)", (name, grp, scholar_id, affiliation))
     lib.conn.commit()
+
+
+# --------------------------------------------------------------------------
+# Google Scholar profile -> name + affiliation (one request, on user action)
+# --------------------------------------------------------------------------
+_SCHOLAR_ID = re.compile(r"^[\w-]{12}$")
+
+
+def scholar_id_from(text):
+    """'https://scholar.google.ca/citations?user=CyhIdmMAAAAJ&hl=ko' -> 'CyhIdmMAAAAJ'."""
+    text = (text or "").strip()
+    if _SCHOLAR_ID.match(text):
+        return text
+    try:
+        u = urllib.parse.urlparse(text)
+    except ValueError:
+        return None
+    if "scholar.google." not in (u.netloc or ""):
+        return None
+    uid = urllib.parse.parse_qs(u.query).get("user", [None])[0]
+    return uid if uid and _SCHOLAR_ID.match(uid) else None
+
+
+def _clean(fragment):
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
+
+
+def short_affiliation(aff):
+    """'Research Director, Inria - École Normale Supérieure' -> 'Inria - École
+    Normale Supérieure' (drop a leading job title)."""
+    if not aff:
+        return ""
+    parts = [p.strip() for p in aff.split(",") if p.strip()]
+    role = re.compile(r"\b(professor|director|student|researcher|scientist|fellow|"
+                      r"postdoc|lecturer|engineer|lead|head|chair|candidate|phd|"
+                      r"assistant|associate|principal|senior|staff|founder|ceo|cto)\b", re.I)
+    while len(parts) > 1 and role.search(parts[0]):
+        parts.pop(0)
+    return ", ".join(parts)[:60]
+
+
+def scholar_profile(text):
+    """Fetch a Google Scholar profile. Returns dict(name, affiliation,
+    scholar_id, titles). Raises DiscoverError."""
+    uid = scholar_id_from(text)
+    if not uid:
+        raise DiscoverError("That is not a Google Scholar profile link "
+                            "(expected …/citations?user=…).")
+    url = f"https://scholar.google.com/citations?user={uid}&hl=en"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 "
+                      "(KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "Accept-Language": "en"})
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=enrich._SSL_CTX) as r:
+            page = r.read(4 * 2**20).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raise DiscoverError(f"Google Scholar refused the request (HTTP {e.code}). "
+                            "Try again later, or type the name instead.")
+    except (urllib.error.URLError, OSError) as e:
+        raise DiscoverError(f"Could not reach Google Scholar: {getattr(e, 'reason', e)}")
+    m = re.search(r'id="gsc_prf_in"[^>]*>(.*?)</div>', page, re.S)
+    if not m:
+        raise DiscoverError("Google Scholar did not return the profile (it may be "
+                            "asking for a CAPTCHA). Type the name instead.")
+    aff = re.search(r'class="gsc_prf_il"[^>]*>(.*?)</div>', page, re.S)
+    return {"name": _clean(m.group(1)),
+            "affiliation": _clean(aff.group(1)) if aff else "",
+            "scholar_id": uid,
+            "titles": [_clean(t) for t in
+                       re.findall(r'class="gsc_a_at"[^>]*>(.*?)</a>', page, re.S)]}
 
 
 def remove_follow(lib, fid):
@@ -256,15 +344,17 @@ def refresh(lib, months=6, progress=None):
 # --------------------------------------------------------------------------
 # recommendations
 # --------------------------------------------------------------------------
-def recommendations(lib, follow_ids=None, sort="newest"):
-    """Cached papers not already in the library, optionally limited to some
-    follows. sort: newest | relevant."""
-    have_arxiv = set()
-    for (doi,) in lib.conn.execute("SELECT doi FROM papers WHERE doi LIKE '%arxiv%'"):
+def recommendations(lib, follow_ids=None, sort="newest", include_owned=False):
+    """Cached papers, optionally limited to some follows. Papers already in
+    the library are left out, or with include_owned kept and marked
+    r["owned"] = paper id. sort: newest | relevant."""
+    have_arxiv = {}
+    for pid, doi in lib.conn.execute("SELECT id, doi FROM papers WHERE doi LIKE '%arxiv%'"):
         m = re.search(r"arxiv\.(\d{4}\.\d{4,5})", doi or "", re.IGNORECASE)
         if m:
-            have_arxiv.add(m.group(1))
-    have_title = {enrich._norm(r[0]) for r in lib.conn.execute("SELECT title FROM papers")}
+            have_arxiv[m.group(1)] = pid
+    have_title = {enrich._norm(t): pid for pid, t in
+                  lib.conn.execute("SELECT id, title FROM papers")}
     want = set(follow_ids) if follow_ids is not None else None
     rows = []
     for r in lib.conn.execute("SELECT * FROM discover_works"):
@@ -272,8 +362,10 @@ def recommendations(lib, follow_ids=None, sort="newest"):
         r["followed"] = json.loads(r["followed"] or "[]")
         if want is not None and not want.intersection(r["followed"]):
             continue
-        if r["arxiv_id"] in have_arxiv or enrich._norm(r["title"]) in have_title:
+        owned = have_arxiv.get(r["arxiv_id"]) or have_title.get(enrich._norm(r["title"]))
+        if owned and not include_owned:
             continue
+        r["owned"] = owned
         rows.append(r)
     if sort == "relevant":
         scores = importer.library_similarity(

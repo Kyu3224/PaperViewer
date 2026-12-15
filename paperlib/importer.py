@@ -254,13 +254,18 @@ def find_duplicate(lib, title, doi):
 # --------------------------------------------------------------------------
 # Public flow
 # --------------------------------------------------------------------------
-def fetch(url, lib, progress=None, online=True):
+def fetch(url, lib, progress=None, online=True, bytes_progress=None):
     """Download + identify + rank categories. Network errors in the online
-    metadata step are not fatal (the PDF's own metadata is used)."""
+    metadata step are not fatal (the PDF's own metadata is used).
+    bytes_progress(got, total) is called while downloading (total 0 = unknown)."""
     say = progress or (lambda *_: None)
     say("Downloading…")
-    path = download(url, progress=lambda got, tot: say(
-        f"Downloading… {got // 1024} KB" + (f" / {tot // 1024} KB" if tot else "")))
+
+    def on_bytes(got, tot):
+        say(f"Downloading… {got // 1024} KB" + (f" / {tot // 1024} KB" if tot else ""))
+        if bytes_progress:
+            bytes_progress(got, tot)
+    path = download(url, progress=on_bytes)
     try:
         say("Reading PDF…")
         fields, authors = metadata.extract(path)
