@@ -80,7 +80,7 @@ class App(ttk.Frame):
         self.cat_filter = ALL
         self.tag_filter = None
         self.author_filter = None
-        self._last_side = "all"
+        self._last_lib_side = "all"
 
         self._build_style()
         self._build_panes()
@@ -147,8 +147,15 @@ class App(ttk.Frame):
 
         # --- middle: header + paper table ---
         mid = ttk.Frame(outer)
-        self._build_header(mid)
-        tbl = ttk.Frame(mid, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
+        self._mid = mid
+        self._discover_view = None
+        self._add_view = None
+        self._view = "library"
+        self._add_return = "library"
+        libview = ttk.Frame(mid); libview.pack(fill="both", expand=True)
+        self._libview = libview
+        self._build_header(libview)
+        tbl = ttk.Frame(libview, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
         cols = ("title", "authors", "year", "cites", "category")
         self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
         # modest base widths (columns stretch): a wide table must not squeeze
@@ -319,7 +326,7 @@ class App(ttk.Frame):
         self._apply_detail_visibility()
 
     def _apply_detail_visibility(self):
-        visible = self._detail_shown.get()
+        visible = self._detail_shown.get() and self._view == "library"
         shown = str(self._right) in map(str, self._outer.panes())
         if visible and not shown:
             self._outer.add(self._right, weight=1)
@@ -395,14 +402,15 @@ class App(ttk.Frame):
 
     def _on_sidebar_pick(self, sel):
         if sel == "discover":
-            self.side.select(self._last_side or "all")
             self.open_discover()
             return
         if sel == "add":
-            self.side.select(self._last_side or "all")
             self.add_from_url()
             return
-        self._last_side = sel
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
+        self._last_lib_side = sel
+        self._show_library_view()
         if sel == "all":
             self._set_filter()
         elif sel.startswith("cat::"):
@@ -885,15 +893,55 @@ class App(ttk.Frame):
             return
         self._refs_win = ReferencesWindow(self)
 
+    # ---- views in the middle area: library list / Discover / Add paper ----
+    def _show_view(self, name):
+        views = {"library": self._libview, "discover": self._discover_view,
+                 "add": self._add_view}
+        for n, v in views.items():
+            if n != name and v is not None and v.winfo_manager():
+                v.pack_forget()
+        if not views[name].winfo_manager():
+            views[name].pack(fill="both", expand=True)
+        self._view = name
+        self._apply_detail_visibility()     # detail panel only with the library
+
+    def _show_library_view(self):
+        if self._view != "library":
+            self._show_view("library")
+
     def add_from_url(self, url=None):
-        AddFromURLDialog(self, url=url)
+        """Add a paper from a link, inside the main window (no extra window)."""
+        if self._add_view is not None:
+            self._add_view.discard()
+            self._add_view.destroy()
+        else:
+            self._add_return = self._view
+        self._add_view = AddPaperView(self._mid, self, url=url)
+        self._show_view("add")
+        self.side.select("add")
+
+    def close_add_view(self, go_back=True):
+        if self._add_view is None:
+            return
+        self._add_view.discard()
+        self._add_view.destroy()
+        self._add_view = None
+        if not go_back:
+            return
+        if self._add_return == "discover":
+            self.open_discover()
+        else:
+            self.side.select(self._last_lib_side)
+            self._show_view("library")
 
     def open_discover(self):
-        win = getattr(self, "_discover_win", None)
-        if win is not None and win.winfo_exists():
-            win.lift()
-            return
-        self._discover_win = DiscoverWindow(self)
+        """Show Discover in the main window's middle area (no extra window)."""
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
+        self.side.select("discover")
+        if self._discover_view is None:
+            self._discover_view = DiscoverView(self._mid, self)
+        self._show_view("discover")
 
     def set_openalex_key(self):
         cfg = config.load_config()
@@ -917,35 +965,39 @@ class App(ttk.Frame):
         self._set_filter()
         self.search_var.set("")
         # de-select sidebar filters visually
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
         self.side.select("all")
-        self._last_side = "all"
+        self._last_lib_side = "all"
+        self._show_library_view()
         self.reload_list(select_id=pid)
         self.load_detail(pid)
         self._apply_detail_visibility()
         self.winfo_toplevel().lift()
 
 
-class AddFromURLDialog(tk.Toplevel):
+class AddPaperView(ttk.Frame):
     """Paste a PDF link -> download, identify, suggest a folder -> confirm.
 
     Network + PDF work runs in a worker thread with its own DB connection;
     the user confirms title / category / file name before anything is filed.
     """
 
-    def __init__(self, app, url=None):
-        super().__init__(app)
+    def __init__(self, parent, app, url=None):
+        super().__init__(parent)
         self.app = app
         self.pending = None
         self._prefill = url
-        self.title("Add paper from URL")
-        self.geometry("640x420")
-        self.transient(app.winfo_toplevel())
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
 
-        frm = ttk.Frame(self, padding=12)
+        head = ttk.Frame(self, padding=(24, 18, 18, 14)); head.pack(fill="x")
+        ttk.Label(head, text="Add Paper", style="H1.TLabel").pack(anchor="w")
+        ttk.Label(head, text="Paste a link — the PDF is downloaded, identified and filed "
+                  "into a category you confirm.", style="Sub.TLabel").pack(anchor="w")
+
+        frm = ttk.Frame(self, padding=(24, 0, 24, 12))
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="PDF link (direct .pdf, arXiv abs/pdf, OpenReview forum):"
-                  ).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(frm, text="PDF LINK  (direct .pdf, arXiv abs/pdf, OpenReview forum)",
+                  style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         self.url_var = tk.StringVar(value=self._prefill or self._clipboard_url())
         url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
         url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
@@ -954,8 +1006,8 @@ class AddFromURLDialog(tk.Toplevel):
         self.fetch_btn.grid(row=1, column=2, padx=(6, 0), pady=(2, 8))
 
         self.status = tk.StringVar(value="")
-        ttk.Label(frm, textvariable=self.status, style="Detail.TLabel",
-                  wraplength=600).grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(frm, textvariable=self.status, style="Sub.TLabel",
+                  wraplength=640).grid(row=2, column=0, columnspan=3, sticky="w")
 
         # review fields (filled after fetch)
         self.title_var = tk.StringVar()
@@ -982,11 +1034,11 @@ class AddFromURLDialog(tk.Toplevel):
             row=7, column=1, columnspan=2, sticky="we", pady=(10, 0))
 
         btns = ttk.Frame(frm)
-        btns.grid(row=8, column=0, columnspan=3, sticky="e", pady=(18, 0))
-        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="right")
+        btns.grid(row=8, column=0, columnspan=3, sticky="w", pady=(18, 0))
         self.save_btn = ttk.Button(btns, text="Save to library", command=self._save,
                                    state="disabled", style="Accent.TButton")
-        self.save_btn.pack(side="right", padx=(0, 8))
+        self.save_btn.pack(side="left")
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=(8, 0))
         frm.columnconfigure(1, weight=1)
         url_ent.focus_set()
         if self.url_var.get():
@@ -1102,84 +1154,108 @@ class AddFromURLDialog(tk.Toplevel):
             messagebox.showerror("Cannot save", f"Could not move the file:\n{e}", parent=self)
             return
         self.pending = None
-        self.destroy()
+        self.app.close_add_view(go_back=False)
         self.app.refresh_sidebar()
         self.app.goto_paper(pid)
         self.app.update_status()
         self.app.status_var.set(f"Added to {p.category}/")
 
-    def _cancel(self):
+    def discard(self):
         if self.pending:
             importer.discard(self.pending)
             self.pending = None
-        self.destroy()
+
+    def _cancel(self):
+        self.app.close_add_view()
 
 
-class DiscoverWindow(tk.Toplevel):
-    """Recent arXiv papers from followed people / groups, minus what you have."""
+class DiscoverView(ttk.Frame):
+    """Recent arXiv papers from followed people / groups, minus what you have.
+    Shown inside the main window in place of the paper list."""
 
     PERIODS = [("3 months", 3), ("6 months", 6), ("12 months", 12), ("24 months", 24)]
     SORTS = [("Newest", "newest"), ("Closest to my library", "relevant")]
 
-    def __init__(self, app):
-        super().__init__(app)
+    def __init__(self, parent, app):
+        super().__init__(parent)
         self.app = app
         self.lib = app.lib
+        P = theme.P
         discover.init(self.lib)
-        self.title("Discover — recent work from people you follow")
-        self.geometry("1100x620")
         self.rows = []
 
-        top = ttk.Frame(self, padding=(8, 6)); top.pack(fill="x")
-        ttk.Label(top, text="Since").pack(side="left")
-        self.period = tk.StringVar(value=self.lib.get_meta("discover_period", "6 months"))
-        ttk.Combobox(top, textvariable=self.period, state="readonly", width=10,
-                     values=[p for p, _ in self.PERIODS]).pack(side="left", padx=(4, 12))
-        ttk.Label(top, text="Sort").pack(side="left")
-        self.sort = tk.StringVar(value="Newest")
-        sb = ttk.Combobox(top, textvariable=self.sort, state="readonly", width=20,
-                          values=[s for s, _ in self.SORTS])
-        sb.pack(side="left", padx=(4, 12))
-        sb.bind("<<ComboboxSelected>>", lambda e: self.reload())
-        ttk.Button(top, text="↻ Refresh from arXiv", command=self.refresh).pack(side="left")
+        # header, same look as the library view
+        head = ttk.Frame(self, padding=(24, 18, 18, 8)); head.pack(fill="x")
+        btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
+        left = ttk.Frame(head); left.pack(side="left", fill="x", expand=True)
+        self.heading = tk.StringVar(value="Discover")
+        ttk.Label(left, textvariable=self.heading, style="H1.TLabel").pack(anchor="w")
         self.status = tk.StringVar()
-        ttk.Label(top, textvariable=self.status, style="Detail.TLabel").pack(side="left", padx=10)
+        ttk.Label(left, textvariable=self.status, style="Sub.TLabel").pack(anchor="w")
 
-        pw = ttk.Panedwindow(self, orient="horizontal"); pw.pack(fill="both", expand=True)
+        self.period = tk.StringVar(value=self.lib.get_meta("discover_period", "6 months"))
+        ttk.Combobox(btns, textvariable=self.period, state="readonly", width=9,
+                     values=[p for p, _ in self.PERIODS]).pack(side="left", padx=3)
+        self.sort = tk.StringVar(value="Newest")
+        sb = ttk.Combobox(btns, textvariable=self.sort, state="readonly", width=18,
+                          values=[s for s, _ in self.SORTS])
+        sb.pack(side="left", padx=3)
+        sb.bind("<<ComboboxSelected>>", lambda e: self.reload())
+        RoundButton(btns, "↻ Refresh", command=self.refresh,
+                    tooltip="Fetch recent papers from arXiv").pack(side="left", padx=3)
+
+        pw = ttk.Panedwindow(self, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=(16, 0))
         # left: follows
-        left = ttk.Frame(pw, width=260)
+        left = ttk.Frame(pw, width=250)
+        ttk.Label(left, text="FOLLOWING", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
         self.ftree = ttk.Treeview(left, show="tree", selectmode="browse")
-        self.ftree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.ftree.pack(fill="both", expand=True)
         self.ftree.bind("<<TreeviewSelect>>", lambda e: self.reload())
         self.ftree.bind("<Double-1>", self._toggle_follow)
-        fb = ttk.Frame(left); fb.pack(fill="x", padx=4, pady=(0, 4))
-        ttk.Button(fb, text="+ Follow…", command=self._add_follow).pack(side="left")
-        ttk.Button(fb, text="Remove", command=self._remove_follow).pack(side="left", padx=4)
-        ttk.Label(left, text="Double-click: follow / pause.  ✓ followed  ○ paused  + suggested",
-                  style="Detail.TLabel", wraplength=240).pack(fill="x", padx=4, pady=(0, 6))
+        fb = ttk.Frame(left); fb.pack(fill="x", pady=(6, 2))
+        RoundButton(fb, "+ Follow", command=self._add_follow, height=26, padx=10,
+                    font=theme.F["small"]).pack(side="left")
+        RoundButton(fb, "Remove", command=self._remove_follow, height=26, padx=10,
+                    font=theme.F["small"]).pack(side="left", padx=4)
+        ttk.Label(left, text="Double-click: follow / pause\n✓ followed  ○ paused  + suggested",
+                  style="Sub.TLabel", font=theme.F["small"]).pack(fill="x", pady=(2, 8))
         pw.add(left, weight=0)
         # right: works
-        right = ttk.Frame(pw)
+        right = ttk.Frame(pw, padding=(12, 0, 0, 0))
         cols = ("title", "who", "date", "cat")
-        self.wtree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
+        tf = ttk.Frame(right); tf.pack(side="top", fill="both", expand=True)
+        self.wtree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse")
         theme.zebra(self.wtree)
-        for c, (label, w) in {"title": ("TITLE", 470), "who": ("FOLLOWED", 190),
-                              "date": ("DATE", 90), "cat": ("ARXIV", 70)}.items():
-            self.wtree.heading(c, text=label)
-            self.wtree.column(c, width=w, anchor="center" if c in ("date", "cat") else "w",
-                              stretch=(c == "title"))
-        vsb = ttk.Scrollbar(right, orient="vertical", command=self.wtree.yview)
+        for c, (label, w) in {"title": ("TITLE", 380), "who": ("FOLLOWED", 150),
+                              "date": ("DATE", 86), "cat": ("ARXIV", 64)}.items():
+            self.wtree.heading(c, text=label, anchor="center" if c in ("date", "cat") else "w")
+            self.wtree.column(c, width=w, minwidth=40,
+                              anchor="center" if c in ("date", "cat") else "w",
+                              stretch=(c in ("title", "who")))
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=self.wtree.yview)
         self.wtree.configure(yscroll=vsb.set)
-        self.wtree.pack(side="top", fill="both", expand=True)
+        self.wtree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
         self.wtree.bind("<<TreeviewSelect>>", self._on_work)
         self.wtree.bind("<Double-1>", lambda e: self._open_page())
-        self.detail = ttk.Label(right, text="", style="Detail.TLabel", wraplength=780,
-                                justify="left")
-        self.detail.pack(fill="x", padx=6, pady=4)
-        wb = ttk.Frame(right); wb.pack(fill="x", padx=6, pady=(0, 6))
-        ttk.Button(wb, text="＋ Add to library", command=self._add_to_library,
-                   style="Accent.TButton").pack(side="left")
-        ttk.Button(wb, text="🌐 Open page", command=self._open_page).pack(side="left", padx=6)
+        # selected paper: title, authors, abstract, actions
+        card = ttk.Frame(right, padding=(4, 10, 12, 12)); card.pack(fill="x")
+        self.d_title = ttk.Label(card, text="Select a paper", style="H2.TLabel",
+                                 wraplength=700, justify="left")
+        self.d_title.pack(anchor="w", fill="x")
+        self.d_authors = ttk.Label(card, text="", style="Sub.TLabel", wraplength=700,
+                                   justify="left")
+        self.d_authors.pack(anchor="w", fill="x", pady=(4, 0))
+        self.detail = ttk.Label(card, text="", wraplength=700, justify="left")
+        self.detail.pack(anchor="w", fill="x", pady=(6, 8))
+        card.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 20, 200))
+                                            for w in (self.d_title, self.d_authors,
+                                                      self.detail)])
+        wb = ttk.Frame(card); wb.pack(anchor="w")
+        RoundButton(wb, "＋ Add to library", command=self._add_to_library,
+                    kind="accent").pack(side="left")
+        RoundButton(wb, "Open page", command=self._open_page).pack(side="left", padx=6)
         pw.add(right, weight=1)
 
         self.populate_follows()
@@ -1188,7 +1264,8 @@ class DiscoverWindow(tk.Toplevel):
             self.after(200, self.refresh)        # first open: fetch automatically
         else:
             ago = (time.time() - float(self.lib.get_meta("discover_refreshed"))) / 3600
-            self.status.set(f"Cached results from {ago:.0f} h ago — Refresh to update.")
+            self.status.set(f"{len(self.rows)} papers not in your library  ·  "
+                            f"updated {ago:.0f} h ago")
 
     # ---- follows panel ----
     def populate_follows(self):
@@ -1271,7 +1348,7 @@ class DiscoverWindow(tk.Toplevel):
                               values=(r["title"], who, r["pub_date"] or "",
                                       r["category"] or ""))
         if self.rows or self.lib.get_meta("discover_refreshed"):
-            self.title(f"Discover — {len(self.rows)} papers not in your library")
+            self.status.set(f"{len(self.rows)} papers not in your library")
 
     def _current(self):
         sel = self.wtree.selection()
@@ -1281,9 +1358,10 @@ class DiscoverWindow(tk.Toplevel):
         r = self._current()
         if r:
             a = r["authors"] or ""
-            summ = r.get("summary") or ""
-            self.detail.config(text=(a[:250] + ("…" if len(a) > 250 else "")) + "\n\n" +
-                               summ[:600] + ("…" if len(summ) > 600 else ""))
+            summ = " ".join((r.get("summary") or "").split())
+            self.d_title.config(text=r["title"])
+            self.d_authors.config(text=a[:250] + ("…" if len(a) > 250 else ""))
+            self.detail.config(text=summ[:700] + ("…" if len(summ) > 700 else ""))
 
     def _open_page(self):
         r = self._current()
@@ -1329,12 +1407,13 @@ class DiscoverWindow(tk.Toplevel):
                         self.status.set(val)
                     else:
                         self._busy = False
-                        if kind == "ok":
-                            self.status.set(f"Updated from arXiv: {val} recent papers.")
-                        else:
-                            self.status.set("⚠ " + val)
                         self.populate_follows()
                         self.reload()
+                        if kind == "ok":
+                            self.status.set(f"{len(self.rows)} papers not in your library"
+                                            f"  ·  just updated ({val} fetched)")
+                        else:
+                            self.status.set("⚠ " + val)
                         return
             except queue.Empty:
                 pass
