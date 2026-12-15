@@ -263,7 +263,13 @@ class Sidebar(tk.Frame):
         self.canvas.bind("<Configure>", self._on_configure)
         self.canvas.bind("<Motion>", self._motion)
         self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
-        self.canvas.bind("<Button-1>", self._click)
+        # Select on press (like Firefox tabs). Tk 8.6.12 on macOS sometimes
+        # drops the press of a very light/short trackpad click and delivers
+        # only the release, so the release acts as a fallback.
+        self._pressed = False
+        self.canvas.bind("<ButtonPress-1>", self._press)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<Double-1>", self._press)
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-40, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(40, "units"))
@@ -372,6 +378,15 @@ class Sidebar(tk.Frame):
         if cur != self._cursor:                 # only touch Cocoa when it changes
             self._cursor = cur
             self.canvas.configure(cursor=cur)
+
+    def _press(self, e):
+        self._pressed = True
+        self._click(e)
+
+    def _release(self, e):
+        if not self._pressed:                   # press was lost: act now
+            self._click(e)
+        self._pressed = False
 
     def _click(self, e):
         kind, payload = self._hit(e)
