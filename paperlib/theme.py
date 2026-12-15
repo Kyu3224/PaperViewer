@@ -250,22 +250,31 @@ class Sidebar(tk.Frame):
         super().__init__(parent, bg=P["sidebar"])
         self.on_select = on_select
         self.collapse = collapse
-        self.canvas = tk.Canvas(self, bg=P["sidebar"], highlightthickness=0, bd=0)
+        # yscrollincrement=1: scroll in pixels, not in 1/10-of-a-page jumps, so
+        # trackpad (and its inertia) never yanks rows from under the pointer
+        self.canvas = tk.Canvas(self, bg=P["sidebar"], highlightthickness=0, bd=0,
+                                yscrollincrement=1)
         self.canvas.pack(fill="both", expand=True)
         self.sections = []
         self.selected = None
         self._hover = None
         self._expanded = set()
         self._rows = []          # (y1, y2, kind, payload)
-        self.canvas.bind("<Configure>", lambda e: self.redraw())
+        self.canvas.bind("<Configure>", self._on_configure)
         self.canvas.bind("<Motion>", self._motion)
         self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
         self.canvas.bind("<Button-1>", self._click)
         self.canvas.bind("<MouseWheel>", self._wheel)
-        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-2, "units"))
-        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(2, "units"))
+        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-40, "units"))
+        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(40, "units"))
+        self._cursor = ""
+        self._width = 0
         self._fbody = tkfont.Font(font=F["body"])
         self._fbold = tkfont.Font(font=F["bold"])
+
+    def _on_configure(self, e):
+        if e.width != self._width:              # height-only changes: no redraw
+            self.redraw()
 
     def set_items(self, sections):
         self.sections = sections
@@ -278,7 +287,10 @@ class Sidebar(tk.Frame):
             self.on_select(iid)
 
     def _wheel(self, e):
-        self.canvas.yview_scroll(int(-e.delta / (120 if abs(e.delta) >= 120 else 1)), "units")
+        # macOS sends small deltas (trackpad: a few px per event); Windows
+        # sends multiples of 120 per wheel notch.
+        d = e.delta / 120 * 40 if abs(e.delta) >= 120 else e.delta * 4
+        self.canvas.yview_scroll(int(-d) or (-1 if d > 0 else 1), "units")
 
     def redraw(self):
         c = self.canvas
@@ -298,9 +310,9 @@ class Sidebar(tk.Frame):
             for iid, icon, text, count in shown:
                 y1, y2 = y, y + self.ROW
                 sel = iid == self.selected
-                if sel or iid == self._hover:
+                if sel:
                     _round_rect(c, 8, y1 + 1, w - 8, y2 - 1, 7,
-                                fill=P["side_sel"] if sel else P["hover"], outline="")
+                                fill=P["side_sel"], outline="", tags=("selpill",))
                 c.create_text(22, (y1 + y2) / 2, text=icon, anchor="w",
                               fill=P["accent"], font=F["icon"])
                 maxw = w - 90
@@ -325,6 +337,21 @@ class Sidebar(tk.Frame):
                 y += 26
             y += 10
         c.configure(scrollregion=(0, 0, w, y + 10))
+        self._width = w
+        self._draw_hover()
+
+    def _draw_hover(self):
+        """Hover pill only: cheap, no full redraw on every mouse move."""
+        c = self.canvas
+        c.delete("hoverpill")
+        if self._hover is None or self._hover == self.selected:
+            return
+        for y1, y2, kind, payload in self._rows:
+            if kind == "item" and payload == self._hover:
+                item = _round_rect(c, 8, y1 + 1, self._width - 8, y2 - 1, 7,
+                                   fill=P["hover"], outline="", tags=("hoverpill",))
+                c.tag_lower(item)          # behind icon/text
+                break
 
     def _hit(self, e):
         y = self.canvas.canvasy(e.y)
@@ -336,12 +363,15 @@ class Sidebar(tk.Frame):
     def _set_hover(self, iid):
         if iid != self._hover:
             self._hover = iid
-            self.redraw()
+            self._draw_hover()
 
     def _motion(self, e):
         kind, payload = self._hit(e)
         self._set_hover(payload if kind == "item" else None)
-        self.canvas.configure(cursor="hand2" if kind else "")
+        cur = "hand2" if kind else ""
+        if cur != self._cursor:                 # only touch Cocoa when it changes
+            self._cursor = cur
+            self.canvas.configure(cursor=cur)
 
     def _click(self, e):
         kind, payload = self._hit(e)
