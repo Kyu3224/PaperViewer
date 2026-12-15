@@ -169,7 +169,8 @@ class App(ttk.Frame):
         right = ttk.Frame(outer, width=340, style="Panel.TFrame")
         self._build_detail(right)
         self._outer, self._right = outer, right
-        self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "1") != "0")
+        # Off by default; only the ◨ button / ⌘I / View menu turns it on.
+        self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "0") == "1")
         if self._detail_shown.get():
             outer.add(right, weight=1)
 
@@ -294,16 +295,21 @@ class App(ttk.Frame):
         self.lib.conn.commit()
 
     def toggle_detail(self, *_):
-        """Show/hide the whole right-hand detail panel (⌘I)."""
+        """Turn the right-hand detail panel on/off (◨ button, ⌘I, View menu).
+        Selecting a paper never opens it by itself."""
         show = not self._detail_shown.get() if _ else self._detail_shown.get()
         self._detail_shown.set(show)
-        panes = self._outer.panes()
-        if show and str(self._right) not in map(str, panes):
-            self._outer.add(self._right, weight=1)
-        elif not show and str(self._right) in map(str, panes):
-            self._outer.forget(self._right)
         self.lib.set_meta("detail_shown", "1" if show else "0")
         self.lib.conn.commit()
+        self._apply_detail_visibility()
+
+    def _apply_detail_visibility(self):
+        visible = self._detail_shown.get()
+        shown = str(self._right) in map(str, self._outer.panes())
+        if visible and not shown:
+            self._outer.add(self._right, weight=1)
+        elif not visible and shown:
+            self._outer.forget(self._right)
 
     def _build_menu(self):
         top = self.winfo_toplevel()
@@ -395,6 +401,8 @@ class App(ttk.Frame):
         self.update_status()
         if select_id:
             self._select_in_tree(select_id)
+        elif self.current_id is not None and not self.tree.exists(str(self.current_id)):
+            self._clear_detail()              # selection left the view
 
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -460,9 +468,23 @@ class App(ttk.Frame):
             return
         pid = int(sel[0])
         self.load_detail(pid)
+        self._apply_detail_visibility()
         p = next((x for x in self.papers if x["id"] == pid), None)
         if p:
             prefetch(os.path.join(self.lib.root, p["relpath"]))
+
+    def _clear_detail(self):
+        self.current_id = None
+        self.hero_title.configure(text="Select a paper")
+        self.hero_authors.configure(text="")
+        self.hero_meta.configure(text="")
+        for e in (self.d_title, self.d_authors, self.d_year, self.d_venue, self.d_doi,
+                  self.d_tags):
+            self._set_entry(e, "")
+        self.d_notes.delete("1.0", "end")
+        self.rel_list.delete(0, "end")
+        self.cite_var.set("Citations: —")
+        self.src_var.set("")
 
     def load_detail(self, pid):
         p = self.lib.get_paper(pid)
@@ -873,6 +895,7 @@ class App(ttk.Frame):
         self._last_side = "all"
         self.reload_list(select_id=pid)
         self.load_detail(pid)
+        self._apply_detail_visibility()
         self.winfo_toplevel().lift()
 
 
