@@ -146,11 +146,23 @@ def _clean_title(t):
     if not t:
         return t
     t = re.sub(r"<[^>]+>", "", t)
+    t = _strip_latex(t)
     t = re.sub(r"\s+", " ", t).strip()
     letters = [c for c in t if c.isalpha()]
     if letters and sum(c.isupper() for c in letters) > len(letters) * 0.8:
         t = _smart_title(t)
     return t
+
+
+def _strip_latex(t):
+    """'$\\pi_{0.5}$: a VLA ...' -> 'π0.5: a VLA ...' (inline math in titles)."""
+    if "$" not in t and "\\" not in t:
+        return t
+    t = t.replace("\\pi", "π").replace("\\alpha", "α").replace("\\beta", "β")
+    t = re.sub(r"[_^]\{([^}]*)\}", r"\1", t)        # x_{0.5} -> x0.5
+    t = re.sub(r"[_^](\w)", r"\1", t)
+    t = re.sub(r"\\(mathrm|text|textbf|mathbf|emph)\{([^}]*)\}", r"\2", t)
+    return t.replace("$", "")
 
 
 def _smart_title(t):

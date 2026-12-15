@@ -41,7 +41,24 @@ never overwrites edits you've made by hand.
 - **Tags** — add comma-separated tags; they appear as filters in the sidebar.
 - **Relations** — link any two papers with a typed relationship
   (`extends`, `cites`, `compares`, `supersedes`, …) and jump between them.
-- **Open PDF** (double-click a row) or **reveal in Finder**.
+- **Open PDF** (double-click a row) or **reveal in Finder**. If iCloud has
+  offloaded a PDF ("Optimize Mac Storage"), selecting the row starts pulling it
+  down in the background so opening it is quick.
+- **＋ Add from URL** — paste a PDF link (a direct `.pdf`, an arXiv `abs`/`pdf`
+  page, an OpenReview forum link, or a bare arXiv id). PaperLibrary downloads
+  it, checks it really is a PDF, reads title/authors (verified online when
+  possible), and **suggests a category from your own library**: the paper is
+  compared (TF-IDF) with everything you have already filed, and the folders of
+  the most similar papers are offered as one-click choices. You confirm the
+  title, folder (or type a new one) and file name before it is saved; possible
+  duplicates are flagged.
+- **Show/hide the detail panel** with ◨ Details or ⌘I; the **View** menu also
+  turns individual fields (Title, Authors, DOI, Notes, …) on or off. The choice
+  is remembered.
+- **Online metadata with verification** — "Update citations" / "↻ Fetch" also
+  replace heuristic titles and authors with the OpenAlex / Semantic Scholar
+  record, but only when that record's authors appear on the PDF's first page.
+  Titles or authors you edit by hand are locked and never overwritten.
 
 ### A note on citation counts
 

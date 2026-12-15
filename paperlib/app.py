@@ -13,13 +13,14 @@ but never modifies the PDF files themselves.
 import os
 import platform
 import queue
+import re
 import subprocess
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-from . import db, scanner, config, enrich
+from . import db, scanner, config, enrich, importer
 from .db import RELATION_KINDS
 
 ALL = "__ALL__"
@@ -52,6 +53,22 @@ def open_path(path):
         messagebox.showerror("Cannot open", str(e))
 
 
+_SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
+
+
+def prefetch(path):
+    """If iCloud has evicted this PDF ("Optimize Mac Storage"), start pulling
+    it down in the background now, so "Open PDF" is instant a moment later."""
+    def work():
+        try:
+            if os.stat(path).st_flags & _SF_DATALESS:
+                with open(path, "rb") as f:   # reading materialises the file
+                    f.read(1)
+        except (OSError, AttributeError):
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
+
 class App(ttk.Frame):
     def __init__(self, master, lib):
         super().__init__(master, padding=0)
@@ -66,6 +83,7 @@ class App(ttk.Frame):
         self._build_style()
         self._build_toolbar()
         self._build_panes()
+        self._build_menu()
         self.refresh_sidebar()
         self.reload_list()
         self.update_status()
@@ -91,11 +109,15 @@ class App(ttk.Frame):
         ent.pack(side="left", padx=(4, 12))
         ent.bind("<Escape>", lambda e: self.search_var.set(""))
 
+        ttk.Button(bar, text="＋ Add from URL",
+                   command=self.add_from_url).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="↻ Rescan", command=self.rescan).pack(side="left")
         ttk.Button(bar, text="⬇ Update citations",
                    command=self.update_citations_all).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="📊 Most-referenced",
                    command=self.open_references).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="◨ Details", command=lambda: self.toggle_detail(True)
+                   ).pack(side="right", padx=(8, 0))
         self.status_var = tk.StringVar(value="")
         ttk.Label(bar, textvariable=self.status_var, style="Detail.TLabel").pack(
             side="right")
@@ -135,49 +157,67 @@ class App(ttk.Frame):
         self.tree.bind("<Double-1>", lambda e: self.open_current_pdf())
         outer.add(mid, weight=3)
 
-        # --- right: detail editor ---
+        # --- right: detail editor (can be hidden with ⌘I / View menu) ---
         right = ttk.Frame(outer, width=340)
         self._build_detail(right)
-        outer.add(right, weight=1)
+        self._outer, self._right = outer, right
+        self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "1") != "0")
+        if self._detail_shown.get():
+            outer.add(right, weight=1)
+
+    # Sections of the detail panel, in display order: (key, menu label).
+    DETAIL_SECTIONS = [("title", "Title"), ("authors", "Authors"),
+                       ("yearvenue", "Year / Venue"), ("doi", "DOI"), ("tags", "Tags"),
+                       ("cites", "Citations"), ("notes", "Notes"),
+                       ("related", "Related papers")]
 
     def _build_detail(self, parent):
         wrap = ttk.Frame(parent, padding=10)
         wrap.pack(fill="both", expand=True)
+        self._detail_wrap = wrap
+        self._sections = {}
 
-        self.d_title = self._field(wrap, "Title")
-        self.d_authors = self._field(wrap, "Authors (comma-separated)")
-        row = ttk.Frame(wrap); row.pack(fill="x", pady=(0, 6))
+        def section(key):
+            f = ttk.Frame(wrap)
+            self._sections[key] = f
+            return f
+
+        self.d_title = self._field(section("title"), "Title")
+        self.d_authors = self._field(section("authors"), "Authors (comma-separated)")
+        row = section("yearvenue")
         ttk.Label(row, text="Year").pack(side="left")
         self.d_year = ttk.Entry(row, width=8); self.d_year.pack(side="left", padx=(6, 16))
         ttk.Label(row, text="Venue").pack(side="left")
         self.d_venue = ttk.Entry(row, width=16); self.d_venue.pack(side="left", padx=6)
-        self.d_doi = self._field(wrap, "DOI")
-        self.d_tags = self._field(wrap, "Tags (comma-separated)")
+        self.d_doi = self._field(section("doi"), "DOI")
+        self.d_tags = self._field(section("tags"), "Tags (comma-separated)")
 
         # citations
-        cite_row = ttk.Frame(wrap); cite_row.pack(fill="x", pady=(0, 6))
+        cite_row = section("cites")
         self.cite_var = tk.StringVar(value="Citations: —")
         ttk.Label(cite_row, textvariable=self.cite_var).pack(side="left")
         ttk.Button(cite_row, text="↻ Fetch", width=8,
                    command=self.fetch_one_citation).pack(side="right")
 
-        ttk.Label(wrap, text="Notes").pack(anchor="w")
-        self.d_notes = tk.Text(wrap, height=5, wrap="word")
-        self.d_notes.pack(fill="x", pady=(0, 6))
+        notes = section("notes")
+        ttk.Label(notes, text="Notes").pack(anchor="w")
+        self.d_notes = tk.Text(notes, height=5, wrap="word")
+        self.d_notes.pack(fill="x")
 
         # relations
-        rel_hdr = ttk.Frame(wrap); rel_hdr.pack(fill="x")
+        rel = section("related")
+        rel_hdr = ttk.Frame(rel); rel_hdr.pack(fill="x")
         ttk.Label(rel_hdr, text="Related papers").pack(side="left")
         ttk.Button(rel_hdr, text="+ Link", width=7,
                    command=self.add_relation_dialog).pack(side="right")
-        self.rel_list = tk.Listbox(wrap, height=4)
+        self.rel_list = tk.Listbox(rel, height=4)
         self.rel_list.pack(fill="x", pady=(0, 2))
         self.rel_list.bind("<Double-1>", self._open_related)
-        relbtn = ttk.Frame(wrap); relbtn.pack(fill="x", pady=(0, 6))
+        relbtn = ttk.Frame(rel); relbtn.pack(fill="x")
         ttk.Button(relbtn, text="Go to", command=self._goto_related).pack(side="left")
         ttk.Button(relbtn, text="Unlink", command=self._unlink_related).pack(side="left", padx=4)
 
-        # actions
+        # actions (always shown)
         act = ttk.Frame(wrap); act.pack(fill="x", side="bottom")
         ttk.Button(act, text="💾 Save", command=self.save_current).pack(side="left")
         ttk.Button(act, text="📄 Open PDF", command=self.open_current_pdf).pack(side="left", padx=4)
@@ -185,6 +225,51 @@ class App(ttk.Frame):
         self.src_var = tk.StringVar(value="")
         ttk.Label(wrap, textvariable=self.src_var, style="Detail.TLabel").pack(
             side="bottom", anchor="w", pady=(6, 0))
+
+        hidden = set(filter(None, (self.lib.get_meta("detail_hidden", "") or "").split(",")))
+        self._section_vars = {k: tk.BooleanVar(value=k not in hidden)
+                              for k, _ in self.DETAIL_SECTIONS}
+        self._layout_sections()
+
+    def _layout_sections(self):
+        for key, _ in self.DETAIL_SECTIONS:
+            self._sections[key].pack_forget()
+        for key, _ in self.DETAIL_SECTIONS:
+            if self._section_vars[key].get():
+                self._sections[key].pack(fill="x", pady=(0, 6))
+
+    def _toggle_section(self):
+        self._layout_sections()
+        hidden = [k for k, v in self._section_vars.items() if not v.get()]
+        self.lib.set_meta("detail_hidden", ",".join(hidden))
+        self.lib.conn.commit()
+
+    def toggle_detail(self, *_):
+        """Show/hide the whole right-hand detail panel (⌘I)."""
+        show = not self._detail_shown.get() if _ else self._detail_shown.get()
+        self._detail_shown.set(show)
+        panes = self._outer.panes()
+        if show and str(self._right) not in map(str, panes):
+            self._outer.add(self._right, weight=1)
+        elif not show and str(self._right) in map(str, panes):
+            self._outer.forget(self._right)
+        self.lib.set_meta("detail_shown", "1" if show else "0")
+        self.lib.conn.commit()
+
+    def _build_menu(self):
+        top = self.winfo_toplevel()
+        menubar = tk.Menu(top)
+        view = tk.Menu(menubar, tearoff=0)
+        view.add_checkbutton(label="Detail panel", variable=self._detail_shown,
+                             command=self.toggle_detail, accelerator="Cmd+I")
+        view.add_separator()
+        for key, label in self.DETAIL_SECTIONS:
+            view.add_checkbutton(label=label, variable=self._section_vars[key],
+                                 command=self._toggle_section)
+        menubar.add_cascade(label="View", menu=view)
+        top.config(menu=menubar)
+        for seq in ("<Command-i>", "<Control-i>"):
+            top.bind_all(seq, lambda e: self.toggle_detail(e))
 
     def _field(self, parent, label):
         ttk.Label(parent, text=label).pack(anchor="w")
@@ -298,10 +383,22 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------
     # detail editor
     def _on_select(self, _evt):
+        # Coalesce rapid selection changes (arrow keys held down): only the
+        # last row is loaded, once the UI is idle.
+        if getattr(self, "_select_job", None):
+            self.after_cancel(self._select_job)
+        self._select_job = self.after(40, self._load_selected)
+
+    def _load_selected(self):
+        self._select_job = None
         sel = self.tree.selection()
         if not sel:
             return
-        self.load_detail(int(sel[0]))
+        pid = int(sel[0])
+        self.load_detail(pid)
+        p = next((x for x in self.papers if x["id"] == pid), None)
+        if p:
+            prefetch(os.path.join(self.lib.root, p["relpath"]))
 
     def load_detail(self, pid):
         p = self.lib.get_paper(pid)
@@ -406,6 +503,11 @@ class App(ttk.Frame):
             return
         p = self.lib.get_paper(self.current_id)
         if p and os.path.exists(p["abspath"]):
+            try:
+                if os.stat(p["abspath"]).st_flags & _SF_DATALESS:
+                    self.status_var.set("Downloading from iCloud… the PDF opens when ready")
+            except (OSError, AttributeError):
+                pass
             open_path(p["abspath"])
         else:
             messagebox.showwarning("Not found", "The PDF file is missing on disk.")
@@ -662,6 +764,9 @@ class App(ttk.Frame):
             return
         self._refs_win = ReferencesWindow(self)
 
+    def add_from_url(self):
+        AddFromURLDialog(self)
+
     def goto_paper(self, pid):
         """Bring a paper into view in the main window (used from other windows)."""
         self._set_filter()
@@ -672,6 +777,193 @@ class App(ttk.Frame):
         self.reload_list(select_id=pid)
         self.load_detail(pid)
         self.winfo_toplevel().lift()
+
+
+class AddFromURLDialog(tk.Toplevel):
+    """Paste a PDF link -> download, identify, suggest a folder -> confirm.
+
+    Network + PDF work runs in a worker thread with its own DB connection;
+    the user confirms title / category / file name before anything is filed.
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.pending = None
+        self.title("Add paper from URL")
+        self.geometry("640x420")
+        self.transient(app.winfo_toplevel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="PDF link (direct .pdf, arXiv abs/pdf, OpenReview forum):"
+                  ).grid(row=0, column=0, columnspan=3, sticky="w")
+        self.url_var = tk.StringVar(value=self._clipboard_url())
+        url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
+        url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        url_ent.bind("<Return>", lambda e: self._fetch())
+        self.fetch_btn = ttk.Button(frm, text="Fetch", command=self._fetch)
+        self.fetch_btn.grid(row=1, column=2, padx=(6, 0), pady=(2, 8))
+
+        self.status = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.status, style="Detail.TLabel",
+                  wraplength=600).grid(row=2, column=0, columnspan=3, sticky="w")
+
+        # review fields (filled after fetch)
+        self.title_var = tk.StringVar()
+        self.cat_var = tk.StringVar()
+        self.file_var = tk.StringVar()
+        ttk.Label(frm, text="Title").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(frm, textvariable=self.title_var, width=70).grid(
+            row=3, column=1, columnspan=2, sticky="we", pady=(10, 0))
+        ttk.Label(frm, text="Authors").grid(row=4, column=0, sticky="nw", pady=(6, 0))
+        self.auth_lbl = ttk.Label(frm, text="", style="Detail.TLabel", wraplength=500)
+        self.auth_lbl.grid(row=4, column=1, columnspan=2, sticky="w", pady=(6, 0))
+
+        ttk.Label(frm, text="Category").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        cats = [c for c, _ in app.lib.categories()]
+        self.cat_box = ttk.Combobox(frm, textvariable=self.cat_var, values=cats, width=30)
+        self.cat_box.grid(row=5, column=1, sticky="w", pady=(10, 0))
+        ttk.Label(frm, text="(pick, or type a new folder name)", style="Detail.TLabel"
+                  ).grid(row=5, column=2, sticky="w", pady=(10, 0))
+        self.sugg_frame = ttk.Frame(frm)
+        self.sugg_frame.grid(row=6, column=1, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Label(frm, text="File name").grid(row=7, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(frm, textvariable=self.file_var, width=70).grid(
+            row=7, column=1, columnspan=2, sticky="we", pady=(10, 0))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=8, column=0, columnspan=3, sticky="e", pady=(18, 0))
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="right")
+        self.save_btn = ttk.Button(btns, text="Save to library", command=self._save,
+                                   state="disabled")
+        self.save_btn.pack(side="right", padx=(0, 8))
+        frm.columnconfigure(1, weight=1)
+        url_ent.focus_set()
+        if self.url_var.get():
+            url_ent.select_range(0, "end")
+
+    def _clipboard_url(self):
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            return ""
+        return text if re.match(r"^https?://\S+$", text) else ""
+
+    def _fetch(self):
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        if self.pending:                      # re-fetch: drop the old download
+            importer.discard(self.pending)
+            self.pending = None
+        self.fetch_btn.config(state="disabled")
+        self.save_btn.config(state="disabled")
+        q = queue.Queue()
+        app = self.app
+
+        def worker():
+            try:
+                wl = db.Library(app.lib.db_path, app.lib.root)
+                try:
+                    p = importer.fetch(url, wl, progress=lambda m: q.put(("msg", m)))
+                finally:
+                    wl.close()
+                q.put(("ok", p))
+            except importer.ImportError_ as e:
+                q.put(("err", str(e)))
+            except Exception as e:            # unexpected: still tell the user
+                q.put(("err", f"{type(e).__name__}: {e}"))
+
+        def poll():
+            try:
+                while True:
+                    kind, val = q.get_nowait()
+                    if kind == "msg":
+                        self.status.set(val)
+                    elif kind == "ok":
+                        self._show(val)
+                        return
+                    else:
+                        self.status.set("⚠ " + val)
+                        self.fetch_btn.config(state="normal")
+                        return
+            except queue.Empty:
+                pass
+            if self.winfo_exists():
+                self.after(120, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(120, poll)
+
+    def _show(self, p):
+        if not self.winfo_exists():
+            importer.discard(p)
+            return
+        self.pending = p
+        self.fetch_btn.config(state="normal")
+        self.title_var.set(p.title or "")
+        a = p.authors or []
+        self.auth_lbl.config(text=", ".join(a[:8]) + (f" … (+{len(a) - 8})" if len(a) > 8 else "")
+                             or "—")
+        self.cat_var.set(p.category)
+        self.file_var.set(p.filename)
+        for w in self.sugg_frame.winfo_children():
+            w.destroy()
+        if p.suggestions:
+            ttk.Label(self.sugg_frame, text="Suggested:", style="Detail.TLabel").pack(side="left")
+            for cat, score in p.suggestions[:3]:
+                ttk.Button(self.sugg_frame, text=f"{cat} {score:.0%}",
+                           command=lambda c=cat: self.cat_var.set(c)).pack(side="left", padx=2)
+        src = ("verified online (" + p.meta_source + ")"
+               if p.meta_source in ("OpenAlex", "Semantic Scholar")
+               else "from the PDF only — online lookup found no confident match "
+                    "(use ↻ Fetch later to retry)")
+        msg = f"Metadata {src}."
+        if p.duplicate:
+            msg += f"\n⚠ Looks like you already have this: {p.duplicate['relpath']}"
+        self.status.set(msg)
+        self.save_btn.config(state="normal")
+        # keep the file name in step with title edits until the user edits it
+        self._auto_name = p.filename
+        if not getattr(self, "_traced", False):
+            self.title_var.trace_add("write", lambda *_: self._title_changed())
+            self._traced = True
+
+    def _title_changed(self):
+        if self.file_var.get() == self._auto_name:
+            self._auto_name = importer.make_filename(self.title_var.get(), "paper.pdf")
+            self.file_var.set(self._auto_name)
+
+    def _save(self):
+        p = self.pending
+        if not p:
+            return
+        p.title = self.title_var.get().strip() or p.title
+        p.category = self.cat_var.get().strip()
+        p.filename = self.file_var.get().strip() or p.filename
+        try:
+            pid = importer.commit(p, self.app.lib)
+        except importer.ImportError_ as e:
+            messagebox.showwarning("Cannot save", str(e), parent=self)
+            return
+        except OSError as e:
+            messagebox.showerror("Cannot save", f"Could not move the file:\n{e}", parent=self)
+            return
+        self.pending = None
+        self.destroy()
+        self.app.refresh_sidebar()
+        self.app.goto_paper(pid)
+        self.app.update_status()
+        self.app.status_var.set(f"Added to {p.category}/")
+
+    def _cancel(self):
+        if self.pending:
+            importer.discard(self.pending)
+            self.pending = None
+        self.destroy()
 
 
 class RelationDialog(tk.Toplevel):
