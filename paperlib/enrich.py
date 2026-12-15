@@ -16,7 +16,9 @@ import json
 import os
 import re
 import ssl
+import threading
 import time
+import xml.etree.ElementTree as ET
 import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
@@ -49,12 +51,54 @@ def _similar(a, b):
     return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
 
 
+_tl = threading.local()          # per-thread: retry_after of the last reply, deadline
+_blocked = {}                    # host -> time until which it is rate-limited
+_blocked_lock = threading.Lock()
+
+
+def _host(url):
+    return urllib.parse.urlsplit(url).netloc
+
+
+def blocked_hosts():
+    now = time.time()
+    return {h: int(t - now) for h, t in _blocked.items() if t > now}
+
+
+def _time_left():
+    d = getattr(_tl, "deadline", None)
+    return None if d is None else d - time.time()
+
+
 def _get(url, retries=3):
+    """GET JSON. Honours rate limits: a host that answered 429 with a long
+    Retry-After (e.g. OpenAlex's daily budget) is skipped until then instead
+    of being retried, and no back-off sleeps past the caller's deadline."""
+    host = _host(url)
+    if _blocked.get(host, 0) > time.time():
+        return None, 429
     for attempt in range(retries + 1):
+        left = _time_left()
+        if left is not None and left <= 0.3:
+            return None, 408                     # out of time: give up quietly
+        _tl.retry_after = None
         data, status = _get_once(url)
-        if status != 429 or attempt == retries:
+        if status != 429:
             return data, status
-        time.sleep(1.5 * (2 ** attempt))   # rate-limited: back off and retry
+        ra = _tl.retry_after
+        wait = 1.5 * (2 ** attempt)
+        if ra is not None and ra > 30:           # daily budget etc.: don't hammer
+            with _blocked_lock:
+                _blocked[host] = time.time() + ra
+            return data, status
+        if ra is not None:
+            wait = max(wait, ra)
+        left = _time_left()
+        if attempt == retries or (left is not None and wait > left - 1):
+            with _blocked_lock:                  # still limited: rest it a while
+                _blocked[host] = time.time() + 120
+            return data, status
+        time.sleep(wait)
     return data, status
 
 
@@ -83,10 +127,17 @@ def _get_once(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT, context=_SSL_CTX) as resp:
+        left = _time_left()
+        timeout = TIMEOUT if left is None else max(1.5, min(TIMEOUT, left))
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
             return json.loads(resp.read().decode("utf-8")), None
     except urllib.error.HTTPError as e:
         # 404 = not found (not a connectivity problem); others bubble up as status.
+        if e.code == 429:
+            try:
+                _tl.retry_after = float(e.headers.get("Retry-After"))
+            except (TypeError, ValueError):
+                _tl.retry_after = None
         return None, e.code
     except urllib.error.URLError as e:
         raise NetworkError(str(e.reason))
@@ -104,6 +155,8 @@ def _queries(title):
     seen, out = set(), []
     for t in items:
         t = (t or "").strip()
+        if not re.search(r"[A-Za-z]{3,}", t):    # 'p026', '2401.01234': not a title
+            continue
         if len(t) >= 2 and _norm(t) not in seen:
             seen.add(_norm(t))
             out.append(t)
@@ -316,7 +369,94 @@ def _s2_pack(w):
 
 
 # --------------------------------------------------------------------------
-def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None):
+# --------------------------------------------------------------------------
+# Free title -> DOI finders (no daily budget): arXiv and Crossref. A DOI makes
+# the OpenAlex lookup a single free request instead of a paid title search.
+# --------------------------------------------------------------------------
+_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _arxiv_find(title, year, accept=None):
+    for query in _queries(title):
+        words = re.findall(r"[A-Za-z0-9]+", query)[:20]
+        if len(words) < 2:
+            continue
+        q = urllib.parse.quote(" AND ".join(f"ti:{w}" for w in words))
+        url = f"https://export.arxiv.org/api/query?search_query={q}&max_results=5"
+        if _blocked.get(_host(url), 0) > time.time():
+            return None
+        left = _time_left()
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=max(1.5, min(8, left or 8)),
+                                        context=_SSL_CTX) as resp:
+                root = ET.fromstring(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                _blocked[_host(url)] = time.time() + 120
+            return None
+        except urllib.error.URLError as e:
+            raise NetworkError(str(e.reason))
+        except Exception:
+            return None
+        cands = []
+        for e in root.findall(_ATOM + "entry"):
+            aid = (e.findtext(_ATOM + "id") or "").rsplit("/abs/", 1)[-1]
+            aid = re.sub(r"v\d+$", "", aid)
+            cands.append({"title": re.sub(r"\s+", " ", e.findtext(_ATOM + "title") or ""),
+                          "year": int((e.findtext(_ATOM + "published") or "0")[:4] or 0) or None,
+                          "authors": [{"name": a.findtext(_ATOM + "name")}
+                                      for a in e.findall(_ATOM + "author")],
+                          "id": aid})
+        best = _pick(cands, query, None, "year", accept)   # preprint year may differ
+        if best and best["id"]:
+            return f"10.48550/arXiv.{best['id']}"
+    return None
+
+
+def _crossref_find(title, year, accept=None):
+    for query in _queries(title):
+        if len(query.split()) < 3:
+            continue
+        url = ("https://api.crossref.org/works?rows=5&select=DOI,title,author,issued,"
+               "is-referenced-by-count,container-title&query.bibliographic="
+               + urllib.parse.quote(query[:300]))
+        data, status = _get(url, retries=0)
+        items = ((data or {}).get("message") or {}).get("items") or []
+        cands = []
+        for it in items:
+            t = (it.get("title") or [""])[0]
+            yr = ((it.get("issued") or {}).get("date-parts") or [[None]])[0][0]
+            names = [f"{a.get('given', '')} {a.get('family', '')}".strip()
+                     for a in it.get("author") or []]
+            cands.append({"title": t, "year": yr, "authors": [{"name": n} for n in names if n],
+                          "doi": it.get("DOI"), "cites": it.get("is-referenced-by-count"),
+                          "venue": (it.get("container-title") or [None])[0]})
+        best = _pick(cands, query, year, "year", accept)
+        if best and best.get("doi"):
+            return best
+    return None
+
+
+def _crossref_pack(c):
+    return {"title": _clean_title(c["title"]), "authors": [a["name"] for a in c["authors"]],
+            "citations": c.get("cites"), "src": "Crossref", "year": c.get("year"),
+            "doi": c["doi"], "venue": c.get("venue"), "ext_id": f"DOI:{c['doi']}",
+            "matched_title": c["title"]}
+
+
+def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None,
+           deadline=None):
+    """deadline: seconds the whole lookup may take (interactive use); without
+    one, rate limits are waited out as before (background refreshes)."""
+    _tl.deadline = time.time() + deadline if deadline else None
+    try:
+        return _lookup(title, year, doi, provider, email, accept)
+    finally:
+        _tl.deadline = None
+
+
+def _lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None):
     """Return a result dict (see _*_pack) or None if no confident match.
 
     `title` may be a string or a list of alternative titles to try in order.
@@ -327,6 +467,13 @@ def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=N
     """
     if not _queries(title) and not doi:
         return None
+    xref = None
+    if not doi:
+        # free DOI first: arXiv preprints, then Crossref (journals, conferences)
+        doi = _arxiv_find(title, year, accept)
+        if not doi:
+            xref = _crossref_find(title, year, accept)
+            doi = xref and xref["doi"]
     order = ([_openalex, _semantic_scholar] if provider == "openalex"
              else [_semantic_scholar, _openalex])
     for fn in order:
@@ -339,7 +486,9 @@ def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=N
             raise
         if res and res.get("citations") is not None:
             return res
-    return None
+        if _time_left() is not None and _time_left() <= 0.3:
+            break
+    return _crossref_pack(xref) if xref else None
 
 
 # --------------------------------------------------------------------------

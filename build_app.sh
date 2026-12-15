@@ -17,7 +17,7 @@ if [ ! -d ".venv" ]; then
     python3 -m venv .venv
 fi
 ./.venv/bin/python -m pip install --quiet --upgrade pip
-./.venv/bin/python -m pip install --quiet PyMuPDF certifi pyinstaller
+./.venv/bin/python -m pip install --quiet PyMuPDF certifi anthropic pyinstaller
 
 WORK="${TMPDIR:-/tmp}/paperlibrary_build"
 OUT="${TMPDIR:-/tmp}/paperlibrary_dist"
@@ -33,6 +33,7 @@ rm -rf "$WORK" "$OUT"
     --osx-bundle-identifier com.paperlibrary.app \
     --hidden-import fitz \
     --hidden-import certifi \
+    --collect-submodules anthropic \
     launcher.py
 
 APP="$OUT/PaperLibrary.app"

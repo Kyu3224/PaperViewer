@@ -161,3 +161,23 @@ not all — especially scanned PDFs or unusual title pages. The "metadata: …" 
 under each paper tells you where the data came from (`pdf metadata`,
 `first-page layout`, or `filename`). Anything wrong is one click away from being
 fixed in the editor, and your fix is preserved on future scans.
+
+### Claude category suggestions (optional)
+
+If Claude Code is installed (`claude` on this Mac), the app asks it headlessly
+(`claude -p`, no tools, no session saved) under the account Claude Code is
+signed in with: no API key needed. Otherwise set Settings → **Claude API key**.
+Toggle with Settings → **Ask Claude for category suggestions**. Claude picks an
+existing category or proposes a new one, with a one-line reason; the built-in
+suggestion is used if Claude is unavailable. Sent per paper: its title and
+abstract, your category names and a few example titles from each category.
+
+### Reader with Claude
+
+Double-click a paper (or **Read**) to open it in the built-in reader: the PDF
+on the left, a Claude panel on the right (✦ Claude toggles it; **Preview**
+still opens the system viewer). Ask anything, or use Summarize /
+Contributions / Limitations / This page. Uses Claude Code if installed
+(sessions live in `~/Library/Application Support/PaperLibrary/claude-chat`),
+else the API key. Sent: the paper's extracted text and your questions.
+Chats are kept per paper until the app quits.

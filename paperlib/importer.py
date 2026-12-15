@@ -52,8 +52,10 @@ class Pending:
     meta_source: str = ""
     suggestions: list = field(default_factory=list)   # [(category, score)]
     category: str = ""
+    confident: bool = True       # False: suggestion is a guess, user must pick
     filename: str = ""
     duplicate: dict = None                              # existing paper, if any
+    first_text: str = ""                                # page 1-2 text (for Claude)
 
 
 # --------------------------------------------------------------------------
@@ -175,6 +177,15 @@ class _Index:
         self.n = len(tfs)
         self.idf = {t: math.log((self.n + 1) / (c + 1)) + 1 for t, c in df.items()}
         self.docs = [(cat, self.vec(tf)) for cat, tf in tfs]
+        # one centroid per category (what the folder is "about" as a whole)
+        acc = defaultdict(lambda: defaultdict(float))
+        for cat, v in self.docs:
+            for t, x in v.items():
+                acc[cat][t] += x
+        self.cents = {}
+        for cat, v in acc.items():
+            norm = math.sqrt(sum(x * x for x in v.values())) or 1.0
+            self.cents[cat] = {t: x / norm for t, x in v.items()}
 
     def vec(self, tf):
         default = math.log(self.n + 1) + 1
@@ -182,23 +193,40 @@ class _Index:
         norm = math.sqrt(sum(x * x for x in v.values())) or 1.0
         return {t: x / norm for t, x in v.items()}
 
-    def sims(self, title, abstract=None):
-        q = self.vec(Counter(_tokens(f"{title} {title} {abstract or ''}")))
+    def query(self, title, abstract=None):
+        return self.vec(Counter(_tokens(f"{title} {title} {abstract or ''}")))
+
+    def sims(self, title, abstract=None, q=None):
+        q = q or self.query(title, abstract)
         out = [(sum(w * d.get(t, 0.0) for t, w in q.items()), cat) for cat, d in self.docs]
         out.sort(reverse=True)
         return out
 
 
-def suggest_categories(lib, title, abstract=None, k=7, exclude_id=None):
-    """Rank existing categories for a paper. Returns [(category, score 0..1)]."""
+# Leave-one-out on the library (250 papers): nearest papers alone 67 % top-1;
+# blended with category centroids 71 %. The top score is well calibrated:
+# >= 0.5 was right 92 % of the time, below that only ~50 %.
+CONFIDENT = 0.5
+
+
+def suggest_categories(lib, title, abstract=None, k=10, exclude_id=None):
+    """Rank existing categories for a paper. Returns [(category, score 0..1)],
+    scores summing to 1: half from the k most similar papers, half from how
+    close the paper is to each category as a whole."""
     idx = _Index(lib, exclude_id)
     if not idx.docs:
         return []
+    q = idx.query(title, abstract)
     score = defaultdict(float)
-    for s, cat in idx.sims(title, abstract)[:k]:
-        score[cat] += s
-    total = sum(score.values()) or 1.0
-    return sorted(((c, v / total) for c, v in score.items()), key=lambda x: -x[1])
+    near = idx.sims(title, q=q)[:k]
+    tot = sum(s ** 3 for s, _ in near) or 1.0
+    for s, cat in near:
+        score[cat] += 0.5 * s ** 3 / tot
+    cs = {cat: sum(w * c.get(t, 0.0) for t, w in q.items()) for cat, c in idx.cents.items()}
+    tot = sum(max(v, 0) ** 3 for v in cs.values()) or 1.0
+    for cat, v in cs.items():
+        score[cat] += 0.5 * max(v, 0) ** 3 / tot
+    return sorted(((c, v) for c, v in score.items() if v > 0.005), key=lambda x: -x[1])
 
 
 def library_similarity(lib, titles, k=5):
@@ -254,7 +282,7 @@ def find_duplicate(lib, title, doi):
 # --------------------------------------------------------------------------
 # Public flow
 # --------------------------------------------------------------------------
-def fetch(url, lib, progress=None, online=True, bytes_progress=None):
+def fetch(url, lib, progress=None, online=True, bytes_progress=None, abstract_hint=None):
     """Download + identify + rank categories. Network errors in the online
     metadata step are not fatal (the PDF's own metadata is used).
     bytes_progress(got, total) is called while downloading (total 0 = unknown)."""
@@ -273,13 +301,20 @@ def fetch(url, lib, progress=None, online=True, bytes_progress=None):
                     title=fields["title"], authors=authors, year=fields.get("year"),
                     venue=fields.get("venue"), doi=fields.get("doi"),
                     abstract=fields.get("abstract"), meta_source=fields["meta_source"])
+        try:
+            import fitz
+            with fitz.open(path) as doc:
+                p.first_text = "\n".join(doc[i].get_text() for i in range(min(2, len(doc))))[:6000]
+        except Exception:
+            pass
         if online:
             say("Looking up metadata online…")
             try:
                 hit = enrich.lookup(
                     [p.title, metadata.filename_query(os.path.basename(path))],
                     p.year, p.doi,
-                    accept=lambda a: metadata.authors_on_page(path, a))
+                    accept=lambda a: metadata.authors_on_page(path, a),
+                    deadline=12)
             except enrich.NetworkError:
                 hit = None
             if hit:
@@ -292,8 +327,12 @@ def fetch(url, lib, progress=None, online=True, bytes_progress=None):
                 p.ext_id = hit.get("ext_id")
                 p.meta_source = hit["src"]
         say("Choosing a category…")
+        if abstract_hint and len(abstract_hint) > len(p.abstract or ""):
+            p.abstract = abstract_hint            # e.g. the arXiv abstract from Discover
         p.suggestions = suggest_categories(lib, p.title, p.abstract)
-        p.category = p.suggestions[0][0] if p.suggestions else "Unsorted"
+        top = p.suggestions[0] if p.suggestions else None
+        p.confident = bool(top and top[1] >= CONFIDENT)
+        p.category = top[0] if p.confident else ""   # unsure: let the user decide
         p.filename = make_filename(p.title, os.path.basename(path))
         p.duplicate = find_duplicate(lib, p.title, p.doi)
         return p

@@ -21,7 +21,8 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-from . import db, scanner, config, enrich, importer, discover, theme, figures
+from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
+from .reader import ReaderView
 from .theme import RoundButton, Sidebar
 from .db import RELATION_KINDS
 
@@ -166,6 +167,8 @@ class App(ttk.Frame):
         self._mid = mid
         self._discover_view = None
         self._add_view = None
+        self._reader_view = None
+        self._chats = {}                 # pid -> Claude chat kept while the app runs
         self._view = "library"
         self._add_return = "library"
         libview = ttk.Frame(mid); libview.pack(fill="both", expand=True)
@@ -311,8 +314,11 @@ class App(ttk.Frame):
 
         # actions (always shown)
         act = ttk.Frame(wrap, style="Panel.TFrame"); act.pack(fill="x", side="bottom")
-        RoundButton(act, "Open PDF", command=self.open_current_pdf, kind="accent",
-                    bg=self.P["panel"]).pack(side="left")
+        RoundButton(act, "Read", command=self.open_current_pdf, kind="accent",
+                    bg=self.P["panel"], tooltip="Open in the reader with Claude beside it"
+                    ).pack(side="left")
+        RoundButton(act, "Preview", command=self.open_current_external,
+                    bg=self.P["panel"], tooltip="Open in Preview").pack(side="left", padx=(6, 0))
         RoundButton(act, "Save", command=self.save_current,
                     bg=self.P["panel"]).pack(side="left", padx=6)
         RoundButton(act, "Finder", command=self.reveal_current,
@@ -380,6 +386,12 @@ class App(ttk.Frame):
         menubar.add_cascade(label="View", menu=view)
         settings = tk.Menu(menubar, tearoff=0)
         settings.add_command(label="OpenAlex API key…", command=self.set_openalex_key)
+        settings.add_separator()
+        self._claude_on = tk.BooleanVar(value=claude_suggest.enabled())
+        settings.add_checkbutton(label="Ask Claude for category suggestions",
+                                 variable=self._claude_on, command=self._toggle_claude)
+        settings.add_command(label="Claude API key (only without Claude Code)…",
+                             command=self.set_claude_key)
         menubar.add_cascade(label="Settings", menu=settings)
         top.config(menu=menubar)
         for seq in ("<Command-i>", "<Command-I>", "<Control-i>"):
@@ -696,6 +708,36 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------
     # pdf actions
     def open_current_pdf(self):
+        """Open in the built-in reader (PDF + Claude panel)."""
+        if self.current_id:
+            self.open_reader(self.current_id)
+
+    def open_reader(self, pid):
+        p = self.lib.get_paper(pid)
+        if not p or not os.path.exists(p["abspath"]):
+            messagebox.showwarning("Not found", "The PDF file is missing on disk.")
+            return
+        if self._reader_view is not None:
+            self._reader_view.destroy()
+        else:
+            self._reader_return = self._view if self._view != "reader" else "library"
+        self._reader_view = ReaderView(self._mid, self, p, self._chats)
+        self._show_view("reader")
+
+    def close_reader(self):
+        if self._reader_view is None:
+            return
+        self._reader_view.destroy()
+        self._reader_view = None
+        back = getattr(self, "_reader_return", "library")
+        if back == "discover" and self._discover_view is not None:
+            self._show_view("discover")
+        elif back == "add" and self._add_view is not None:
+            self._show_view("add")
+        else:
+            self._show_view("library")
+
+    def open_current_external(self):
         if not self.current_id:
             return
         p = self.lib.get_paper(self.current_id)
@@ -1029,8 +1071,11 @@ class App(ttk.Frame):
 
     # ---- views in the middle area: library list / Discover / Add paper ----
     def _show_view(self, name):
+        if name != "reader" and self._reader_view is not None:   # leaving the reader
+            self._reader_view.destroy()
+            self._reader_view = None
         views = {"library": self._libview, "discover": self._discover_view,
-                 "add": self._add_view}
+                 "add": self._add_view, "reader": self._reader_view}
         for n, v in views.items():
             if n != name and v is not None and v.winfo_manager():
                 v.pack_forget()
@@ -1047,14 +1092,15 @@ class App(ttk.Frame):
         if key and self._discover_view is not None:
             self._discover_view.set_dl_status(key, text)
 
-    def add_from_url(self, url=None, title=None, key=None):
+    def add_from_url(self, url=None, title=None, key=None, abstract=None):
         """Add a paper from a link, inside the main window (no extra window)."""
         if self._add_view is not None:
             self._add_view.discard()
             self._add_view.destroy()
         else:
             self._add_return = self._view
-        self._add_view = AddPaperView(self._mid, self, url=url, title_hint=title, key=key)
+        self._add_view = AddPaperView(self._mid, self, url=url, title_hint=title, key=key,
+                                      abstract_hint=abstract)
         self._show_view("add")
         self.side.select("add")
 
@@ -1082,6 +1128,34 @@ class App(ttk.Frame):
         elif self._view != "discover":
             self._discover_view.reload()       # downloaded marks may have changed
         self._show_view("discover")
+
+    def _toggle_claude(self):
+        on = self._claude_on.get()
+        claude_suggest.set_enabled(on)
+        via = claude_suggest.backend()
+        if on and via is None:
+            self.status_var.set("Claude suggestions on, but Claude Code was not found and no "
+                                "API key is set.")
+        else:
+            self.status_var.set("Claude category suggestions " + (
+                f"on (via {'Claude Code' if via == 'code' else 'API key'})." if on else "off."))
+
+    def set_claude_key(self):
+        key = simpledialog.askstring(
+            "Claude API key",
+            "Used only to suggest a category when you add a paper.\n"
+            "Sent to Anthropic per paper: its title and abstract, your category names\n"
+            "and a few example titles from each category.\n\n"
+            "Get a key at platform.claude.com (Settings → API keys). The key is stored\n"
+            "on this Mac in ~/Library/Application Support/PaperLibrary/config.json.\n"
+            "Leave empty to remove.",
+            initialvalue=claude_suggest.api_key(), parent=self, show="•")
+        if key is None:
+            return
+        claude_suggest.set_api_key(key)
+        self._claude_on.set(claude_suggest.enabled())
+        self.status_var.set("Claude key saved — category suggestions on."
+                            if key.strip() else "Claude key removed.")
 
     def set_openalex_key(self):
         cfg = config.load_config()
@@ -1123,13 +1197,14 @@ class AddPaperView(ttk.Frame):
     the user confirms title / category / file name before anything is filed.
     """
 
-    def __init__(self, parent, app, url=None, title_hint=None, key=None):
+    def __init__(self, parent, app, url=None, title_hint=None, key=None, abstract_hint=None):
         super().__init__(parent)
         self.app = app
         self.pending = None
         self._prefill = url
         self._title_hint = title_hint
         self._key = key                    # Discover row (arXiv id) being added
+        self._abstract_hint = abstract_hint
 
         head = ttk.Frame(self, padding=(24, 18, 18, 14)); head.pack(fill="x")
         ttk.Label(head, text="Add Paper", style="H1.TLabel").pack(anchor="w")
@@ -1208,6 +1283,10 @@ class AddPaperView(ttk.Frame):
         app = self.app
         hint = self._title_hint or importer._url_filename(importer.normalize_url(url))
         app.activity_start(hint)
+        self._claude_job = None
+        if claude_suggest.enabled() and self._title_hint and self._abstract_hint:
+            # Discover already knows title + abstract: ask Claude while downloading
+            self._claude_job = self._start_claude(self._title_hint, self._abstract_hint)
 
         def worker():
             try:
@@ -1221,7 +1300,9 @@ class AddPaperView(ttk.Frame):
                             last[0] = now
                             q.put(("bytes", (got, total)))
                     p = importer.fetch(url, wl, progress=lambda m: q.put(("msg", m)),
-                                       bytes_progress=on_bytes)
+                                       bytes_progress=on_bytes,
+                                       abstract_hint=self._abstract_hint)
+                    p.claude = p.claude_error = None
                 finally:
                     wl.close()
                 q.put(("ok", p))
@@ -1267,6 +1348,62 @@ class AddPaperView(ttk.Frame):
         threading.Thread(target=worker, daemon=True).start()
         app.after(120, poll)
 
+    VERIFIED = ("OpenAlex", "Semantic Scholar", "Crossref")
+
+    def _start_claude(self, title, abstract, page_text=None):
+        """Ask Claude in a background thread. Returns a job dict; job['done']
+        is set when job['result'] or job['error'] is filled in."""
+        job = {"done": threading.Event(), "result": None, "error": None}
+        app = self.app
+
+        def run():
+            wl = db.Library(app.lib.db_path, app.lib.root)
+            try:
+                job["result"] = claude_suggest.suggest(wl, title, abstract, page_text)
+            except claude_suggest.ClaudeUnavailable as e:
+                job["error"] = str(e)
+            except Exception as e:                # never block adding the paper
+                job["error"] = f"{type(e).__name__}: {e}"
+            finally:
+                wl.close()
+                job["done"].set()
+        threading.Thread(target=run, daemon=True).start()
+        return job
+
+    def _await_claude(self, p, job):
+        if not self.winfo_exists() or self.pending is not p:
+            return
+        if not job["done"].is_set():
+            self.after(150, lambda: self._await_claude(p, job))
+            return
+        p.claude_waiting = False
+        p.claude, p.claude_error = job["result"], job["error"]
+        cl = p.claude
+        meta = (cl or {}).get("metadata")
+        if meta and p.meta_source not in self.VERIFIED:
+            # online lookup found nothing: use what Claude read off the PDF
+            if self.title_var.get() == (p.title or ""):
+                self.title_var.set(meta["title"])
+            if self.file_var.get() == p.filename:
+                p.filename = importer.make_filename(meta["title"], p.filename)
+                self.file_var.set(p.filename)
+            p.title = meta["title"]
+            p.authors = meta["authors"] or p.authors
+            p.year = meta["year"] or p.year
+            p.venue = meta["venue"] or p.venue
+            p.doi = meta["doi"] or p.doi
+            p.meta_source = "Claude (from the PDF)"
+            a = p.authors or []
+            self.auth_lbl.config(text=", ".join(a[:8]) + (f" … (+{len(a) - 8})"
+                                                         if len(a) > 8 else "") or "—")
+        # take Claude's pick unless the user already chose something themselves
+        if cl and cl.get("category") and self.cat_var.get() == (p.auto_category or ""):
+            p.category = cl["category"]
+            p.confident = True
+            self.cat_var.set(p.category)
+            p.auto_category = p.category
+        self._render_suggestions(p)
+
     def _show(self, p):
         if not self.winfo_exists():
             importer.discard(p)
@@ -1277,24 +1414,86 @@ class AddPaperView(ttk.Frame):
         a = p.authors or []
         self.auth_lbl.config(text=", ".join(a[:8]) + (f" … (+{len(a) - 8})" if len(a) > 8 else "")
                              or "—")
-        self.cat_var.set(p.category)
         self.file_var.set(p.filename)
+        p.claude_waiting = False
+        if getattr(p, "claude", None) is None and not getattr(p, "claude_error", None) \
+                and claude_suggest.enabled():
+            # one call: category + (when the online lookup failed) metadata
+            need_meta = p.meta_source not in self.VERIFIED and p.first_text
+            job = getattr(self, "_claude_job", None)
+            if job is None or need_meta:
+                job = self._start_claude(p.title, p.abstract,
+                                         p.first_text if need_meta else None)
+            self._claude_job = None
+            p.claude_waiting = True
+            self.after(150, lambda: self._await_claude(p, job))
+        cl = getattr(p, "claude", None)
+        if cl and cl.get("category"):
+            p.category = cl["category"]           # Claude's pick wins
+            p.confident = True
+        p.auto_category = p.category
+        self.cat_var.set(p.category)
+        self._render_suggestions(p)
+        self.save_btn.config(state="normal")
+
+    def _render_suggestions(self, p):
+        cl = getattr(p, "claude", None)
         for w in self.sugg_frame.winfo_children():
             w.destroy()
+        if getattr(p, "claude_waiting", False):
+            ttk.Button(self.sugg_frame, text="✦ Claude: thinking…", state="disabled"
+                       ).pack(side="left", padx=(0, 8))
+        elif cl and cl.get("category"):
+            chips = []                             # recommended one first
+            if cl.get("existing"):
+                chips.append((cl["existing"], ""))
+            if cl.get("new_name"):
+                chips.append((cl["new_name"], "  (new)"))
+            chips.sort(key=lambda c: c[0] != cl["category"])
+            for name, tag in chips:
+                ttk.Button(self.sugg_frame, text=f"✦ Claude: {name.replace('_', ' ')}{tag}",
+                           style="Accent.TButton" if name == cl["category"] else "TButton",
+                           command=lambda c=name: self.cat_var.set(c)
+                           ).pack(side="left", padx=(0, 8))
         if p.suggestions:
-            ttk.Label(self.sugg_frame, text="Suggested:", style="Detail.TLabel").pack(side="left")
+            ttk.Label(self.sugg_frame, text="Suggested:" if p.confident else "Maybe:",
+                      style="Sub.TLabel").pack(side="left")
             for cat, score in p.suggestions[:3]:
-                ttk.Button(self.sugg_frame, text=f"{cat} {score:.0%}",
+                ttk.Button(self.sugg_frame, text=f"{cat.replace('_', ' ')}  {score:.0%}",
                            command=lambda c=cat: self.cat_var.set(c)).pack(side="left", padx=2)
-        src = ("verified online (" + p.meta_source + ")"
-               if p.meta_source in ("OpenAlex", "Semantic Scholar")
-               else "from the PDF only — online lookup found no confident match "
-                    "(use ↻ Fetch later to retry)")
+        ttk.Button(self.sugg_frame, text="＋ New category…",
+                   command=self._new_category).pack(side="left", padx=(8, 2))
+        if p.meta_source in self.VERIFIED:
+            src = "verified online (" + p.meta_source + ")"
+        elif p.meta_source.startswith("Claude"):
+            src = "read from the PDF by Claude (no online match, so no citation count yet)"
+        elif getattr(p, "claude_waiting", False):
+            src = "from the PDF — no online match; Claude is reading the first page…"
+        else:
+            src = ("from the PDF only — online lookup found no confident match "
+                   "(use ↻ Fetch later to retry)")
         msg = f"Metadata {src}."
+        if cl and cl.get("category"):
+            if cl.get("is_new"):
+                pick = f"new category {cl['category']} (folder created on save)"
+                if cl.get("existing"):
+                    pick += f"; closest existing: {cl['existing']}"
+            else:
+                pick = cl["category"]
+                if cl.get("new_name"):
+                    pick += f"; or a new category {cl['new_name']}"
+            msg += (f"\n✦ {cl.get('via', 'Claude')} ({cl.get('confidence', '?')} fit): "
+                    f"{pick}. {cl.get('reason', '')}")
+        elif getattr(p, "claude_error", None):
+            msg += f"\n✦ Claude unavailable: {p.claude_error} Using the built-in suggestion."
+        elif getattr(p, "claude_waiting", False):
+            msg += "\n✦ Asking Claude for a category… (you can save without waiting)"
+        if not p.confident and not getattr(p, "claude_waiting", False):
+            msg += ("\n⚠ Not sure which category this belongs to — pick one above "
+                    "(or ＋ New category) before saving.")
         if p.duplicate:
             msg += f"\n⚠ Looks like you already have this: {p.duplicate['relpath']}"
         self.status.set(msg)
-        self.save_btn.config(state="normal")
         # keep the file name in step with title edits until the user edits it
         self._auto_name = p.filename
         if not getattr(self, "_traced", False):
@@ -1306,9 +1505,20 @@ class AddPaperView(ttk.Frame):
             self._auto_name = importer.make_filename(self.title_var.get(), "paper.pdf")
             self.file_var.set(self._auto_name)
 
+    def _new_category(self):
+        self.cat_var.set("")
+        self.cat_box.focus_set()
+        self.status.set("Type a name for the new category (a new folder is created) "
+                        "and press Save to library.")
+
     def _save(self):
         p = self.pending
         if not p:
+            return
+        if not self.cat_var.get().strip():
+            self.status.set("⚠ Pick a category first — one of the suggestions, an "
+                            "existing one from the list, or type a new name.")
+            self.cat_box.focus_set()
             return
         p.title = self.title_var.get().strip() or p.title
         p.category = self.cat_var.get().strip()
@@ -1695,7 +1905,7 @@ class DiscoverView(ttk.Frame):
         r = self._current()
         p = self.lib.get_paper(r["owned"]) if r and r.get("owned") else None
         if p:
-            open_path(p["abspath"])
+            self.app.open_reader(p["id"])
 
     def _show_owned(self):
         r = self._current()
@@ -1861,7 +2071,7 @@ class DiscoverView(ttk.Frame):
             self._show_owned()
             return
         self.app.add_from_url(r["pdf_url"] or r["abs_url"], title=r["title"],
-                              key=r["arxiv_id"])
+                              key=r["arxiv_id"], abstract=r.get("summary"))
 
     def refresh(self):
         if getattr(self, "_busy", False):

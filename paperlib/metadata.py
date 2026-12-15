@@ -279,6 +279,13 @@ def _extract_from_layout(page):
             title_y, prev_size = y, size
         elif y - title_y > 0.5:
             break  # title block ended
+    if title_parts and re.search(r"[:\-–—]$", title_parts[-1]):
+        # "Diffusion Policy:" + a smaller subtitle line right below it
+        for size, y, text in ordered:
+            if y > title_y + 0.5:
+                if y - title_y < prev_size * 2.2 and size >= max_size * 0.6:
+                    title_parts.append(text)
+                break
     title = re.sub(r"\s+", " ", " ".join(title_parts)).strip()
     title = re.sub(r"\s+[a-z*†‡]$", "", title)          # trailing footnote mark
 
