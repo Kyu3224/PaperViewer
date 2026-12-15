@@ -92,6 +92,7 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------
     def _build_style(self):
         theme.apply(self.winfo_toplevel())
+        theme.enable_first_click(self.winfo_toplevel())
         self.P = theme.P
 
     def _build_header(self, parent):

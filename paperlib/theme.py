@@ -8,8 +8,10 @@
 * RoundButton and Sidebar are Canvas-drawn so they get real rounded pills.
 """
 
+import os
 import subprocess
 import sys
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -232,6 +234,55 @@ class RoundButton(tk.Canvas):
     def _click(self, e):
         if self.command and 0 <= e.x <= self._bw and 0 <= e.y <= self._bh:
             self.command()
+
+
+def _seconds_since_mouse_down():
+    """macOS: seconds since the last left mouse-down anywhere (CoreGraphics)."""
+    try:
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        f = cg.CGEventSourceSecondsSinceLastEventType
+        f.restype, f.argtypes = ctypes.c_double, [ctypes.c_int32, ctypes.c_uint32]
+        return f(0, 1)          # combined session state, kCGEventLeftMouseDown
+    except Exception:
+        return None
+
+
+def enable_first_click(root):
+    """Tk on macOS swallows the click that brings an inactive window to the
+    front (other apps, e.g. Firefox tabs, act on it). When the window was
+    activated by a mouse-down, replay that click on the widget under the
+    pointer unless Tk delivers it itself."""
+    if sys.platform != "darwin":
+        return
+    state = {"pending": False}
+
+    def real_press(_e):
+        state["pending"] = False
+
+    def replay(x, y):
+        if not state["pending"]:
+            return
+        state["pending"] = False
+        w = root.winfo_containing(x, y)
+        if w is None:
+            return
+        lx, ly = x - w.winfo_rootx(), y - w.winfo_rooty()
+        w.event_generate("<ButtonPress-1>", x=lx, y=ly, rootx=x, rooty=y)
+        w.event_generate("<ButtonRelease-1>", x=lx, y=ly, rootx=x, rooty=y)
+
+    def activated(e):
+        if e.widget is not root:
+            return
+        since = _seconds_since_mouse_down()
+        if since is None or since > 0.4:        # keyboard (⌘-Tab) or Dock
+            return
+        x, y = root.winfo_pointerxy()
+        state["pending"] = True
+        root.after(120, lambda: replay(x, y))
+
+    root.bind("<Activate>", activated, add="+")
+    root.bind_all("<ButtonPress-1>", real_press, add="+")
 
 
 class Sidebar(tk.Frame):
