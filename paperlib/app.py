@@ -1237,22 +1237,27 @@ class DiscoverView(ttk.Frame):
         self.wtree.configure(yscroll=vsb.set)
         self.wtree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
-        self.wtree.bind("<<TreeviewSelect>>", self._on_work)
-        self.wtree.bind("<Double-1>", lambda e: self._open_page())
+        self.wtree.bind("<<TreeviewSelect>>", self._on_work_soon)
+        self.wtree.bind("<ButtonPress-1>", self._note_press, add="+")
+        self.wtree.bind("<Double-1>", self._double)
         # selected paper: title, authors, abstract, actions
-        card = ttk.Frame(right, padding=(4, 10, 12, 12)); card.pack(fill="x")
-        self.d_title = ttk.Label(card, text="Select a paper", style="H2.TLabel",
-                                 wraplength=700, justify="left")
-        self.d_title.pack(anchor="w", fill="x")
-        self.d_authors = ttk.Label(card, text="", style="Sub.TLabel", wraplength=700,
-                                   justify="left")
-        self.d_authors.pack(anchor="w", fill="x", pady=(4, 0))
-        self.detail = ttk.Label(card, text="", wraplength=700, justify="left")
-        self.detail.pack(anchor="w", fill="x", pady=(6, 8))
-        card.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 20, 200))
-                                            for w in (self.d_title, self.d_authors,
-                                                      self.detail)])
-        wb = ttk.Frame(card); wb.pack(anchor="w")
+        # fixed height: a different abstract length must not resize (and so
+        # fully re-layout) the 300+ row table on every click
+        card = ttk.Frame(right, padding=(4, 10, 12, 12), height=230)
+        card.pack(fill="x")
+        card.pack_propagate(False)
+        # one read-only Text widget instead of three wrapping labels: Text
+        # wraps lazily and updates far faster than re-measured labels
+        P = theme.P
+        self.card_text = tk.Text(card, wrap="word", height=6, bd=0, highlightthickness=0,
+                                 padx=0, pady=0, bg=P["bg"], fg=P["text"], cursor="arrow",
+                                 font=theme.F["body"], takefocus=0)
+        self.card_text.tag_configure("title", font=theme.F["h2"], spacing3=4)
+        self.card_text.tag_configure("authors", foreground=P["muted"], spacing3=8)
+        self.card_text.pack(fill="both", expand=True)
+        self._set_card("Select a paper", "", "")
+        wb = ttk.Frame(card)
+        wb.pack(anchor="w", side="bottom", fill="x", before=self.card_text, pady=(6, 0))
         RoundButton(wb, "＋ Add to library", command=self._add_to_library,
                     kind="accent").pack(side="left")
         RoundButton(wb, "Open page", command=self._open_page).pack(side="left", padx=6)
@@ -1354,14 +1359,41 @@ class DiscoverView(ttk.Frame):
         sel = self.wtree.selection()
         return self.rows[int(sel[0])] if sel else None
 
+    def _set_card(self, title, authors, summary):
+        t = self.card_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.insert("end", title + "\n", "title")
+        if authors:
+            t.insert("end", authors + "\n", "authors")
+        t.insert("end", summary)
+        t.configure(state="disabled")
+
+    def _note_press(self, e):
+        self._cur_press_row = self.wtree.identify_row(e.y)
+
+    def _double(self, e):
+        # open only when both clicks hit the same row: two quick clicks on
+        # different rows are two selections, not a double-click
+        # (the 2nd press goes to <Double-1> only, so _cur_press_row is the 1st)
+        row = self.wtree.identify_row(e.y)
+        if row and row == getattr(self, "_cur_press_row", None):
+            self._open_page()
+
+    def _on_work_soon(self, _evt):
+        # coalesce rapid clicks / arrow keys: update the card once when idle
+        if getattr(self, "_work_job", None):
+            self.after_cancel(self._work_job)
+        self._work_job = self.after_idle(lambda: self._on_work(None))
+
     def _on_work(self, _evt):
+        self._work_job = None
         r = self._current()
         if r:
             a = r["authors"] or ""
             summ = " ".join((r.get("summary") or "").split())
-            self.d_title.config(text=r["title"])
-            self.d_authors.config(text=a[:250] + ("…" if len(a) > 250 else ""))
-            self.detail.config(text=summ[:700] + ("…" if len(summ) > 700 else ""))
+            self._set_card(r["title"], a[:250] + ("…" if len(a) > 250 else ""),
+                           summ[:900] + ("…" if len(summ) > 900 else ""))
 
     def _open_page(self):
         r = self._current()
