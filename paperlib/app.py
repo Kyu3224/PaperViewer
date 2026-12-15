@@ -99,6 +99,9 @@ class App(ttk.Frame):
         P = self.P
         head = ttk.Frame(parent, padding=(24, 18, 18, 8))
         head.pack(side="top", fill="x")
+        # Buttons are packed first: when the window gets narrow (e.g. the
+        # detail panel is open) the title is clipped, never the buttons.
+        btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
         left = ttk.Frame(head); left.pack(side="left", fill="x", expand=True)
         self.view_title = tk.StringVar(value="All Papers")
         ttk.Label(left, textvariable=self.view_title, style="H1.TLabel").pack(anchor="w")
@@ -109,15 +112,17 @@ class App(ttk.Frame):
         ttk.Label(sub, textvariable=self.status_var, style="Sub.TLabel").pack(
             side="left", padx=(14, 0))
 
-        btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
-        for text, cmd, kind in (("＋ Add Paper", self.add_from_url, "accent"),
-                                ("✦ Discover", self.open_discover, "plain"),
-                                ("↻", self.rescan, "plain"),
-                                ("Citations", self.update_citations_all, "plain"),
-                                ("References", self.open_references, "plain"),
-                                ("◨", lambda: self.toggle_detail(True), "plain")):
-            RoundButton(btns, text, command=cmd, kind=kind,
-                        padx=12 if len(text) > 2 else 10).pack(side="left", padx=3)
+        # One text action, the rest compact icon pills with tooltips, so the
+        # row stays narrow enough to never be clipped.
+        for text, cmd, kind, tip in (
+                ("＋ Add Paper", self.add_from_url, "accent", "Add a paper from a PDF link"),
+                ("✦", self.open_discover, "plain", "Discover new papers"),
+                ("↻", self.rescan, "plain", "Rescan folders"),
+                ("⬇", self.update_citations_all, "plain", "Update citations & metadata"),
+                ("▤", self.open_references, "plain", "Most-referenced works"),
+                ("◨", lambda: self.toggle_detail(True), "plain", "Show / hide details  (⌘I)")):
+            RoundButton(btns, text, command=cmd, kind=kind, tooltip=tip,
+                        padx=12 if len(text) > 2 else 9).pack(side="left", padx=3)
 
     def _build_panes(self):
         P = self.P
@@ -130,7 +135,7 @@ class App(ttk.Frame):
         sbox.pack(fill="x")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._on_search())
-        ent = ttk.Entry(sbox, textvariable=self.search_var, style="Search.TEntry")
+        ent = ttk.Entry(sbox, textvariable=self.search_var, style="Search.TEntry", width=12)
         ent.pack(fill="x")
         ent.bind("<Escape>", lambda e: self.search_var.set(""))
         self._search_entry = ent
@@ -145,15 +150,17 @@ class App(ttk.Frame):
         tbl = ttk.Frame(mid, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
         cols = ("title", "authors", "year", "cites", "category")
         self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
-        headings = {"title": ("TITLE", 360), "authors": ("AUTHORS", 200),
-                    "year": ("YEAR", 60), "cites": ("CITES", 64),
-                    "category": ("CATEGORY", 130)}
+        # modest base widths (columns stretch): a wide table must not squeeze
+        # the detail panel to nothing in a small window
+        headings = {"title": ("TITLE", 260), "authors": ("AUTHORS", 150),
+                    "year": ("YEAR", 52), "cites": ("CITES", 58),
+                    "category": ("CATEGORY", 110)}
         self._sort_state = {}
         for c, (label, w) in headings.items():
             self.tree.heading(c, text=label, anchor="center" if c in ("year", "cites") else "w",
                               command=lambda c=c: self._sort_by(c))
             anchor = "center" if c in ("year", "cites") else "w"
-            self.tree.column(c, width=w, anchor=anchor,
+            self.tree.column(c, width=w, minwidth=40, anchor=anchor,
                              stretch=(c in ("title", "authors")))
         vsb = ttk.Scrollbar(tbl, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscroll=vsb.set)
@@ -173,6 +180,7 @@ class App(ttk.Frame):
         self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "0") == "1")
         if self._detail_shown.get():
             outer.add(right, weight=1)
+        self.after(60, self._place_sashes)
 
     def _search_hint(self, ent):
         """Grey 'Search' placeholder inside the sidebar search field."""
@@ -205,6 +213,12 @@ class App(ttk.Frame):
         wrap.pack(fill="both", expand=True)
         self._detail_wrap = wrap
         self._sections = {}
+
+        # close button, always reachable whatever the window width
+        bar = ttk.Frame(wrap, style="Panel.TFrame"); bar.pack(fill="x", pady=(0, 6))
+        RoundButton(bar, "✕", command=lambda: self.toggle_detail(True), bg=self.P["panel"],
+                    height=24, padx=8, font=theme.F["small"]).pack(side="right")
+        ttk.Label(bar, text="DETAILS", style="Section.TLabel").pack(side="left")
 
         # hero: big title, authors, one-line facts (read-only)
         self.hero_title = ttk.Label(wrap, text="Select a paper", style="H2.TLabel",
@@ -308,8 +322,19 @@ class App(ttk.Frame):
         shown = str(self._right) in map(str, self._outer.panes())
         if visible and not shown:
             self._outer.add(self._right, weight=1)
+            # give the panel a sensible width instead of whatever is left over
+            self.after(60, self._place_sashes)
         elif not visible and shown:
             self._outer.forget(self._right)
+
+    def _place_sashes(self):
+        """Sidebar ~230 px, detail panel ~340 px (less in a very small window)."""
+        o = self._outer
+        o.update_idletasks()
+        total = o.winfo_width()
+        o.sashpos(0, 230)
+        if len(o.panes()) == 3:
+            o.sashpos(1, max(total - min(360, int(total * 0.34)), 230 + 300))
 
     def _build_menu(self):
         top = self.winfo_toplevel()
@@ -326,7 +351,7 @@ class App(ttk.Frame):
         settings.add_command(label="OpenAlex API key…", command=self.set_openalex_key)
         menubar.add_cascade(label="Settings", menu=settings)
         top.config(menu=menubar)
-        for seq in ("<Command-i>", "<Control-i>"):
+        for seq in ("<Command-i>", "<Command-I>", "<Control-i>"):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
 
     def _field(self, parent, label):

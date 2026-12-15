@@ -169,11 +169,44 @@ def _round_rect(c, x1, y1, x2, y2, r, **kw):
     return c.create_polygon(pts, smooth=True, **kw)
 
 
+class Tooltip:
+    """Small delayed hover label."""
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.tip, self.job = widget, text, None, None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _e):
+        self.job = self.widget.after(450, self._show)
+
+    def _show(self):
+        if self.tip or not self.widget.winfo_ismapped():
+            return
+        x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        tk.Label(self.tip, text=self.text, bg=P["text"], fg=P["bg"], font=F["small"],
+                 padx=8, pady=3).pack()
+        self.tip.update_idletasks()
+        self.tip.wm_geometry(f"+{x - self.tip.winfo_width() // 2}+{y}")
+
+    def _hide(self, _e=None):
+        if self.job:
+            self.widget.after_cancel(self.job)
+            self.job = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
 class RoundButton(tk.Canvas):
     """Pill-shaped button. kind: 'accent' (red, white text) or 'plain' (grey)."""
 
     def __init__(self, parent, text, command=None, kind="plain", bg=None, padx=14,
-                 height=30, font=None):
+                 height=30, font=None, tooltip=None):
         self._font = tkfont.Font(font=font or F["body"])
         w = self._font.measure(text) + 2 * padx
         super().__init__(parent, width=w, height=height, highlightthickness=0, bd=0,
@@ -181,9 +214,11 @@ class RoundButton(tk.Canvas):
         self.kind, self.command, self.text = kind, command, text
         self._bh, self._bw = height, w
         self._draw(False)
-        self.bind("<Enter>", lambda e: self._draw(True))
-        self.bind("<Leave>", lambda e: self._draw(False))
+        self.bind("<Enter>", lambda e: self._draw(True), add="+")
+        self.bind("<Leave>", lambda e: self._draw(False), add="+")
         self.bind("<ButtonRelease-1>", self._click)
+        if tooltip:
+            Tooltip(self, tooltip)
 
     def _draw(self, hover):
         self.delete("all")
