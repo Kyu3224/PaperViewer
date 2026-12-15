@@ -20,7 +20,8 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-from . import db, scanner, config, enrich, importer, discover
+from . import db, scanner, config, enrich, importer, discover, theme
+from .theme import RoundButton, Sidebar
 from .db import RELATION_KINDS
 
 ALL = "__ALL__"
@@ -79,9 +80,9 @@ class App(ttk.Frame):
         self.cat_filter = ALL
         self.tag_filter = None
         self.author_filter = None
+        self._last_side = "all"
 
         self._build_style()
-        self._build_toolbar()
         self._build_panes()
         self._build_menu()
         self.refresh_sidebar()
@@ -90,82 +91,107 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------
     def _build_style(self):
-        style = ttk.Style()
-        try:
-            style.theme_use("aqua")  # native mac look when available
-        except tk.TclError:
-            pass
-        style.configure("Treeview", rowheight=24)
-        style.configure("Detail.TLabel", foreground="#666")
+        theme.apply(self.winfo_toplevel())
+        self.P = theme.P
 
-    def _build_toolbar(self):
-        bar = ttk.Frame(self, padding=(8, 6))
-        bar.pack(side="top", fill="x")
-
-        ttk.Label(bar, text="🔍").pack(side="left")
-        self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *_: self._on_search())
-        ent = ttk.Entry(bar, textvariable=self.search_var, width=40)
-        ent.pack(side="left", padx=(4, 12))
-        ent.bind("<Escape>", lambda e: self.search_var.set(""))
-
-        ttk.Button(bar, text="＋ Add from URL",
-                   command=self.add_from_url).pack(side="left", padx=(0, 6))
-        ttk.Button(bar, text="✨ Discover",
-                   command=self.open_discover).pack(side="left", padx=(0, 6))
-        ttk.Button(bar, text="↻ Rescan", command=self.rescan).pack(side="left")
-        ttk.Button(bar, text="⬇ Update citations",
-                   command=self.update_citations_all).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="📊 Most-referenced",
-                   command=self.open_references).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text="◨ Details", command=lambda: self.toggle_detail(True)
-                   ).pack(side="right", padx=(8, 0))
+    def _build_header(self, parent):
+        """Large title + count on the left, pill buttons on the right."""
+        P = self.P
+        head = ttk.Frame(parent, padding=(24, 18, 18, 8))
+        head.pack(side="top", fill="x")
+        left = ttk.Frame(head); left.pack(side="left", fill="x", expand=True)
+        self.view_title = tk.StringVar(value="All Papers")
+        ttk.Label(left, textvariable=self.view_title, style="H1.TLabel").pack(anchor="w")
+        self.count_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.status_var, style="Detail.TLabel").pack(
-            side="right")
+        sub = ttk.Frame(left); sub.pack(anchor="w", fill="x")
+        ttk.Label(sub, textvariable=self.count_var, style="Sub.TLabel").pack(side="left")
+        ttk.Label(sub, textvariable=self.status_var, style="Sub.TLabel").pack(
+            side="left", padx=(14, 0))
+
+        btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
+        for text, cmd, kind in (("＋ Add Paper", self.add_from_url, "accent"),
+                                ("✦ Discover", self.open_discover, "plain"),
+                                ("↻", self.rescan, "plain"),
+                                ("Citations", self.update_citations_all, "plain"),
+                                ("References", self.open_references, "plain"),
+                                ("◨", lambda: self.toggle_detail(True), "plain")):
+            RoundButton(btns, text, command=cmd, kind=kind,
+                        padx=12 if len(text) > 2 else 10).pack(side="left", padx=3)
 
     def _build_panes(self):
+        P = self.P
         outer = ttk.Panedwindow(self, orient="horizontal")
         outer.pack(fill="both", expand=True)
 
-        # --- left: categories + tags ---
-        left = ttk.Frame(outer, width=210)
-        self.side = ttk.Treeview(left, show="tree", selectmode="browse")
-        self.side.pack(fill="both", expand=True, padx=4, pady=4)
-        self.side.bind("<<TreeviewSelect>>", self._on_sidebar_select)
+        # --- left: search + sidebar (Apple Music style) ---
+        left = ttk.Frame(outer, width=230, style="Side.TFrame")
+        sbox = ttk.Frame(left, style="Side.TFrame", padding=(12, 14, 12, 4))
+        sbox.pack(fill="x")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._on_search())
+        ent = ttk.Entry(sbox, textvariable=self.search_var, style="Search.TEntry")
+        ent.pack(fill="x")
+        ent.bind("<Escape>", lambda e: self.search_var.set(""))
+        self._search_entry = ent
+        self._search_hint(ent)
+        self.side = Sidebar(left, self._on_sidebar_pick)
+        self.side.pack(fill="both", expand=True)
         outer.add(left, weight=0)
 
-        # --- middle: paper table ---
+        # --- middle: header + paper table ---
         mid = ttk.Frame(outer)
+        self._build_header(mid)
+        tbl = ttk.Frame(mid, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
         cols = ("title", "authors", "year", "cites", "category")
-        self.tree = ttk.Treeview(mid, columns=cols, show="headings",
-                                 selectmode="browse")
-        headings = {"title": ("Title", 340), "authors": ("Authors", 190),
-                    "year": ("Year", 55), "cites": ("Cites", 60),
-                    "category": ("Category", 120)}
+        self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
+        headings = {"title": ("TITLE", 360), "authors": ("AUTHORS", 200),
+                    "year": ("YEAR", 60), "cites": ("CITES", 64),
+                    "category": ("CATEGORY", 130)}
         self._sort_state = {}
         for c, (label, w) in headings.items():
-            self.tree.heading(c, text=label,
+            self.tree.heading(c, text=label, anchor="center" if c in ("year", "cites") else "w",
                               command=lambda c=c: self._sort_by(c))
             anchor = "center" if c in ("year", "cites") else "w"
             self.tree.column(c, width=w, anchor=anchor,
                              stretch=(c in ("title", "authors")))
-        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        vsb = ttk.Scrollbar(tbl, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscroll=vsb.set)
-        self.tree.tag_configure("missing", foreground="#bbb")
+        theme.zebra(self.tree)
+        self.tree.tag_configure("missing", foreground=P["faint"])
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Double-1>", lambda e: self.open_current_pdf())
         outer.add(mid, weight=3)
 
-        # --- right: detail editor (can be hidden with ⌘I / View menu) ---
-        right = ttk.Frame(outer, width=340)
+        # --- right: detail (can be hidden with ⌘I / View menu) ---
+        right = ttk.Frame(outer, width=340, style="Panel.TFrame")
         self._build_detail(right)
         self._outer, self._right = outer, right
         self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "1") != "0")
         if self._detail_shown.get():
             outer.add(right, weight=1)
+
+    def _search_hint(self, ent):
+        """Grey 'Search' placeholder inside the sidebar search field."""
+        hint = "Search"
+
+        def show(_=None):
+            if not self.search_var.get() and self.focus_get() is not ent:
+                ent.configure(foreground=self.P["muted"])
+                self._hinting = True
+                ent.delete(0, "end"); ent.insert(0, hint)
+
+        def hide(_=None):
+            if getattr(self, "_hinting", False):
+                self._hinting = False
+                ent.delete(0, "end")
+                ent.configure(foreground=self.P["text"])
+
+        ent.bind("<FocusIn>", hide)
+        ent.bind("<FocusOut>", show)
+        self.after(10, show)
 
     # Sections of the detail panel, in display order: (key, menu label).
     DETAIL_SECTIONS = [("title", "Title"), ("authors", "Authors"),
@@ -174,59 +200,80 @@ class App(ttk.Frame):
                        ("related", "Related papers")]
 
     def _build_detail(self, parent):
-        wrap = ttk.Frame(parent, padding=10)
+        wrap = ttk.Frame(parent, padding=(20, 22, 20, 14), style="Panel.TFrame")
         wrap.pack(fill="both", expand=True)
         self._detail_wrap = wrap
         self._sections = {}
 
+        # hero: big title, authors, one-line facts (read-only)
+        self.hero_title = ttk.Label(wrap, text="Select a paper", style="H2.TLabel",
+                                    wraplength=300, justify="left")
+        self.hero_title.pack(anchor="w", fill="x")
+        self.hero_authors = ttk.Label(wrap, text="", style="PanelMuted.TLabel",
+                                      wraplength=300, justify="left")
+        self.hero_authors.pack(anchor="w", fill="x", pady=(6, 0))
+        self.hero_meta = ttk.Label(wrap, text="", style="Panel.TLabel",
+                                   foreground=self.P["accent"], font=theme.F["bold"])
+        self.hero_meta.pack(anchor="w", pady=(8, 14))
+        wrap.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 40, 120))
+                                            for w in (self.hero_title, self.hero_authors)])
+
         def section(key):
-            f = ttk.Frame(wrap)
+            f = ttk.Frame(wrap, style="Panel.TFrame")
             self._sections[key] = f
             return f
 
         self.d_title = self._field(section("title"), "Title")
         self.d_authors = self._field(section("authors"), "Authors (comma-separated)")
         row = section("yearvenue")
-        ttk.Label(row, text="Year").pack(side="left")
-        self.d_year = ttk.Entry(row, width=8); self.d_year.pack(side="left", padx=(6, 16))
-        ttk.Label(row, text="Venue").pack(side="left")
-        self.d_venue = ttk.Entry(row, width=16); self.d_venue.pack(side="left", padx=6)
+        yv = ttk.Frame(row, style="Panel.TFrame"); yv.pack(fill="x")
+        ycol = ttk.Frame(yv, style="Panel.TFrame"); ycol.pack(side="left")
+        ttk.Label(ycol, text="YEAR", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
+        self.d_year = ttk.Entry(ycol, width=7); self.d_year.pack(anchor="w")
+        vcol = ttk.Frame(yv, style="Panel.TFrame"); vcol.pack(side="left", fill="x",
+                                                              expand=True, padx=(10, 0))
+        ttk.Label(vcol, text="VENUE", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
+        self.d_venue = ttk.Entry(vcol); self.d_venue.pack(fill="x")
         self.d_doi = self._field(section("doi"), "DOI")
         self.d_tags = self._field(section("tags"), "Tags (comma-separated)")
 
         # citations
         cite_row = section("cites")
         self.cite_var = tk.StringVar(value="Citations: —")
-        ttk.Label(cite_row, textvariable=self.cite_var).pack(side="left")
-        ttk.Button(cite_row, text="↻ Fetch", width=8,
-                   command=self.fetch_one_citation).pack(side="right")
+        ttk.Label(cite_row, textvariable=self.cite_var, style="Panel.TLabel").pack(side="left")
+        RoundButton(cite_row, "↻ Fetch", command=self.fetch_one_citation, bg=self.P["panel"],
+                    height=26, padx=10, font=theme.F["small"]).pack(side="right")
 
         notes = section("notes")
-        ttk.Label(notes, text="Notes").pack(anchor="w")
-        self.d_notes = tk.Text(notes, height=5, wrap="word")
+        ttk.Label(notes, text="NOTES", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
+        self.d_notes = tk.Text(notes, height=5, wrap="word", padx=8, pady=6)
         self.d_notes.pack(fill="x")
 
         # relations
         rel = section("related")
-        rel_hdr = ttk.Frame(rel); rel_hdr.pack(fill="x")
-        ttk.Label(rel_hdr, text="Related papers").pack(side="left")
-        ttk.Button(rel_hdr, text="+ Link", width=7,
-                   command=self.add_relation_dialog).pack(side="right")
-        self.rel_list = tk.Listbox(rel, height=4)
-        self.rel_list.pack(fill="x", pady=(0, 2))
+        rel_hdr = ttk.Frame(rel, style="Panel.TFrame"); rel_hdr.pack(fill="x", pady=(0, 3))
+        ttk.Label(rel_hdr, text="RELATED PAPERS", style="Section.TLabel").pack(side="left")
+        RoundButton(rel_hdr, "+ Link", command=self.add_relation_dialog, bg=self.P["panel"],
+                    height=24, padx=9, font=theme.F["small"]).pack(side="right")
+        self.rel_list = tk.Listbox(rel, height=4, activestyle="none")
+        self.rel_list.pack(fill="x", pady=(0, 4))
         self.rel_list.bind("<Double-1>", self._open_related)
-        relbtn = ttk.Frame(rel); relbtn.pack(fill="x")
-        ttk.Button(relbtn, text="Go to", command=self._goto_related).pack(side="left")
-        ttk.Button(relbtn, text="Unlink", command=self._unlink_related).pack(side="left", padx=4)
+        relbtn = ttk.Frame(rel, style="Panel.TFrame"); relbtn.pack(fill="x")
+        for text, cmd in (("Go to", self._goto_related), ("Unlink", self._unlink_related)):
+            RoundButton(relbtn, text, command=cmd, bg=self.P["panel"], height=24, padx=10,
+                        font=theme.F["small"]).pack(side="left", padx=(0, 4))
 
         # actions (always shown)
-        act = ttk.Frame(wrap); act.pack(fill="x", side="bottom")
-        ttk.Button(act, text="💾 Save", command=self.save_current).pack(side="left")
-        ttk.Button(act, text="📄 Open PDF", command=self.open_current_pdf).pack(side="left", padx=4)
-        ttk.Button(act, text="📁 Finder", command=self.reveal_current).pack(side="left")
+        act = ttk.Frame(wrap, style="Panel.TFrame"); act.pack(fill="x", side="bottom")
+        RoundButton(act, "Open PDF", command=self.open_current_pdf, kind="accent",
+                    bg=self.P["panel"]).pack(side="left")
+        RoundButton(act, "Save", command=self.save_current,
+                    bg=self.P["panel"]).pack(side="left", padx=6)
+        RoundButton(act, "Finder", command=self.reveal_current,
+                    bg=self.P["panel"]).pack(side="left")
         self.src_var = tk.StringVar(value="")
-        ttk.Label(wrap, textvariable=self.src_var, style="Detail.TLabel").pack(
-            side="bottom", anchor="w", pady=(6, 0))
+        ttk.Label(wrap, textvariable=self.src_var, style="PanelMuted.TLabel",
+                  font=theme.F["small"]).pack(side="bottom", anchor="w", pady=(8, 8))
 
         hidden = set(filter(None, (self.lib.get_meta("detail_hidden", "") or "").split(",")))
         self._section_vars = {k: tk.BooleanVar(value=k not in hidden)
@@ -238,7 +285,7 @@ class App(ttk.Frame):
             self._sections[key].pack_forget()
         for key, _ in self.DETAIL_SECTIONS:
             if self._section_vars[key].get():
-                self._sections[key].pack(fill="x", pady=(0, 6))
+                self._sections[key].pack(fill="x", pady=(0, 12))
 
     def _toggle_section(self):
         self._layout_sections()
@@ -277,42 +324,53 @@ class App(ttk.Frame):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
 
     def _field(self, parent, label):
-        ttk.Label(parent, text=label).pack(anchor="w")
+        label = re.sub(r"\s*\(.*\)$", "", label).upper()      # "AUTHORS"
+        ttk.Label(parent, text=label, style="Section.TLabel").pack(anchor="w", pady=(0, 3))
         e = ttk.Entry(parent)
-        e.pack(fill="x", pady=(0, 6))
+        e.pack(fill="x")
         return e
 
     # ------------------------------------------------------------------
     # sidebar
     def refresh_sidebar(self):
-        self.side.delete(*self.side.get_children())
-        self.side.insert("", "end", iid="all",
-                         text=f"📚 All papers ({self.lib.stats()['papers']})",
-                         open=True)
-        cat_root = self.side.insert("", "end", iid="cat_root", text="Categories", open=True)
-        for name, n in self.lib.categories():
-            self.side.insert(cat_root, "end", iid=f"cat::{name}", text=f"{name} ({n})")
+        stats = self.lib.stats()
+        sections = [("Library", [("all", "♫", "All Papers", stats["papers"]),
+                                 ("discover", "✦", "Discover", None),
+                                 ("add", "＋", "Add from URL", None)]),
+                    ("Categories", [(f"cat::{n}", "≡", n.replace("_", " "), c)
+                                    for n, c in self.lib.categories()])]
         tags = self.lib.all_tags()
         if tags:
-            tag_root = self.side.insert("", "end", iid="tag_root", text="Tags", open=True)
-            for name, n in tags:
-                self.side.insert(tag_root, "end", iid=f"tag::{name}", text=f"🏷 {name} ({n})")
-
-        # Authors, most-prolific first. Collapsed by default since the list is long.
-        authors = self.lib.all_authors(order="count")
+            sections.append(("Tags", [(f"tag::{n}", "#", n.replace("Lab: ", ""), c)
+                                      for n, c in tags]))
+        authors = self.lib.all_authors(order="count")[:150]
         if authors:
-            auth_root = self.side.insert(
-                "", "end", iid="auth_root",
-                text=f"Authors ({len(authors)})", open=False)
-            for name, n in authors:
-                self.side.insert(auth_root, "end", iid=f"auth::{name}",
-                                 text=f"👤 {name} ({n})")
+            sections.append(("Authors…", [(f"auth::{n}", "●", n, c) for n, c in authors]))
+        self.side.set_items(sections)
+        if self.side.selected is None:
+            self.side.select("all")
 
     def _set_filter(self, cat=ALL, tag=None, author=None):
         self.cat_filter, self.tag_filter, self.author_filter = cat, tag, author
+        if cat != ALL:
+            self.view_title.set(cat.replace("_", " "))
+        elif tag:
+            self.view_title.set(tag.replace("Lab: ", ""))
+        elif author:
+            self.view_title.set(author)
+        else:
+            self.view_title.set("All Papers")
 
-    def _on_sidebar_select(self, _evt):
-        sel = self.side.focus()
+    def _on_sidebar_pick(self, sel):
+        if sel == "discover":
+            self.side.select(self._last_side or "all")
+            self.open_discover()
+            return
+        if sel == "add":
+            self.side.select(self._last_side or "all")
+            self.add_from_url()
+            return
+        self._last_side = sel
         if sel == "all":
             self._set_filter()
         elif sel.startswith("cat::"):
@@ -328,7 +386,8 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------
     # paper list
     def reload_list(self, select_id=None):
-        search = self.search_var.get().strip() or None
+        search = (None if getattr(self, "_hinting", False)
+                  else self.search_var.get().strip() or None)
         self.papers = self.lib.list_papers(
             category=self.cat_filter, search=search, tag=self.tag_filter,
             author=self.author_filter)
@@ -339,12 +398,12 @@ class App(ttk.Frame):
 
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
-        for p in self.papers:
+        for i, p in enumerate(self.papers):
             authors = ", ".join(p["authors"][:3])
             if len(p["authors"]) > 3:
                 authors += " et al."
             title = p["title"] or p["filename"]
-            tags = ("missing",) if p["missing"] else ()
+            tags = ("odd" if i % 2 else "even",) + (("missing",) if p["missing"] else ())
             cites = p["citations"] if p["citations"] is not None else ""
             self.tree.insert("", "end", iid=str(p["id"]),
                              values=(title, authors, p["year"] or "", cites,
@@ -418,6 +477,14 @@ class App(ttk.Frame):
         self._set_entry(self.d_tags, ", ".join(p["tags"]))
         self.d_notes.delete("1.0", "end")
         self.d_notes.insert("1.0", p["notes"] or "")
+        self.hero_title.configure(text=p["title"] or p["filename"])
+        a = p["authors"]
+        self.hero_authors.configure(
+            text=", ".join(a[:6]) + (f"  +{len(a) - 6} more" if len(a) > 6 else ""))
+        facts = [str(p["year"]) if p["year"] else None,
+                 (p["venue"] or "")[:40] or None,
+                 f"{p['citations']:,} citations" if p["citations"] is not None else None]
+        self.hero_meta.configure(text="  ·  ".join(f for f in facts if f))
         src = p["meta_source"] or "?"
         miss = "  ⚠ file missing" if p["missing"] else ""
         self.src_var.set(f"{p['filename']}  ·  metadata: {src}{miss}")
@@ -529,9 +596,10 @@ class App(ttk.Frame):
     def update_status(self):
         s = self.lib.stats()
         shown = len(self.papers)
-        self.status_var.set(
-            f"{shown} shown · {s['papers']} papers · {s['authors']} authors · "
-            f"{s['relations']} links" + (f" · {s['missing']} missing" if s["missing"] else ""))
+        self.count_var.set(
+            f"{shown} papers" + (f" of {s['papers']}" if shown != s["papers"] else "")
+            + f"  ·  {s['authors']} authors"
+            + (f"  ·  {s['missing']} missing" if s["missing"] else ""))
 
     def rescan(self):
         """Scan in a worker thread; marshal progress to Tk through a queue.
@@ -801,8 +869,8 @@ class App(ttk.Frame):
         self._set_filter()
         self.search_var.set("")
         # de-select sidebar filters visually
-        if "all" in self.side.get_children():
-            self.side.selection_set("all")
+        self.side.select("all")
+        self._last_side = "all"
         self.reload_list(select_id=pid)
         self.load_detail(pid)
         self.winfo_toplevel().lift()
@@ -868,7 +936,7 @@ class AddFromURLDialog(tk.Toplevel):
         btns.grid(row=8, column=0, columnspan=3, sticky="e", pady=(18, 0))
         ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="right")
         self.save_btn = ttk.Button(btns, text="Save to library", command=self._save,
-                                   state="disabled")
+                                   state="disabled", style="Accent.TButton")
         self.save_btn.pack(side="right", padx=(0, 8))
         frm.columnconfigure(1, weight=1)
         url_ent.focus_set()
@@ -1045,8 +1113,9 @@ class DiscoverWindow(tk.Toplevel):
         right = ttk.Frame(pw)
         cols = ("title", "who", "date", "cat")
         self.wtree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
-        for c, (label, w) in {"title": ("Title", 470), "who": ("Followed author(s)", 190),
-                              "date": ("Date", 90), "cat": ("arXiv", 70)}.items():
+        theme.zebra(self.wtree)
+        for c, (label, w) in {"title": ("TITLE", 470), "who": ("FOLLOWED", 190),
+                              "date": ("DATE", 90), "cat": ("ARXIV", 70)}.items():
             self.wtree.heading(c, text=label)
             self.wtree.column(c, width=w, anchor="center" if c in ("date", "cat") else "w",
                               stretch=(c == "title"))
@@ -1059,7 +1128,8 @@ class DiscoverWindow(tk.Toplevel):
                                 justify="left")
         self.detail.pack(fill="x", padx=6, pady=4)
         wb = ttk.Frame(right); wb.pack(fill="x", padx=6, pady=(0, 6))
-        ttk.Button(wb, text="＋ Add to library", command=self._add_to_library).pack(side="left")
+        ttk.Button(wb, text="＋ Add to library", command=self._add_to_library,
+                   style="Accent.TButton").pack(side="left")
         ttk.Button(wb, text="🌐 Open page", command=self._open_page).pack(side="left", padx=6)
         pw.add(right, weight=1)
 
@@ -1148,8 +1218,9 @@ class DiscoverWindow(tk.Toplevel):
         self.wtree.delete(*self.wtree.get_children())
         for i, r in enumerate(self.rows[:1000]):
             who = ", ".join(names[x] for x in r["followed"] if x in names)
-            self.wtree.insert("", "end", iid=str(i), values=(
-                r["title"], who, r["pub_date"] or "", r["category"] or ""))
+            self.wtree.insert("", "end", iid=str(i), tags=("odd" if i % 2 else "even",),
+                              values=(r["title"], who, r["pub_date"] or "",
+                                      r["category"] or ""))
         if self.rows or self.lib.get_meta("discover_refreshed"):
             self.title(f"Discover — {len(self.rows)} papers not in your library")
 
