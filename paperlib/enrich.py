@@ -1,16 +1,4 @@
-"""Fetch citation counts (and backfill year/DOI/venue) from the open web.
-
-Google Scholar has no public API and blocks scrapers, so we use two free,
-key-less scholarly APIs instead:
-
-  * OpenAlex            (cited_by_count)  -- primary; generous rate limits
-  * Semantic Scholar    (citationCount)   -- fallback; Scholar-like numbers
-
-A paper is matched by DOI when we have one, otherwise by a title search whose
-top hit must clear a similarity threshold (and, if both years are known, sit
-within a couple of years). No match -> we leave the citation count untouched
-rather than guess. Everything uses only the Python standard library.
-"""
+"""Fetch citation counts (and backfill year/DOI/venue) from the open web."""
 
 import json
 import os
@@ -23,8 +11,8 @@ import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
 
-# python.org macOS builds ship without a usable system CA bundle, so build the
-# SSL context from certifi when it is available (falling back to the default).
+# python.org macOS builds ship without a usable system CA bundle, so build the SSL context from
+# certifi when it is available (falling back to the default).
 try:
     import certifi
     _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
@@ -60,20 +48,13 @@ def _host(url):
     return urllib.parse.urlsplit(url).netloc
 
 
-def blocked_hosts():
-    now = time.time()
-    return {h: int(t - now) for h, t in _blocked.items() if t > now}
-
-
 def _time_left():
     d = getattr(_tl, "deadline", None)
     return None if d is None else d - time.time()
 
 
 def _get(url, retries=3):
-    """GET JSON. Honours rate limits: a host that answered 429 with a long
-    Retry-After (e.g. OpenAlex's daily budget) is skipped until then instead
-    of being retried, and no back-off sleeps past the caller's deadline."""
+    """GET JSON."""
     host = _host(url)
     if _blocked.get(host, 0) > time.time():
         return None, 429
@@ -103,8 +84,7 @@ def _get(url, retries=3):
 
 
 def openalex_key():
-    """Optional personal OpenAlex API key (free at openalex.org/settings/api).
-    Without one, requests share a small daily budget per IP address."""
+    """Optional personal OpenAlex API key (free at openalex.org/settings/api)."""
     key = os.environ.get("PAPERLIB_OPENALEX_KEY")
     if key:
         return key.strip()
@@ -146,8 +126,7 @@ def _get_once(url):
 
 
 def _queries(title):
-    """`title` may be one string or several alternatives (e.g. the extracted
-    title plus one derived from the file name); try each, de-duplicated."""
+    """`title` may be one string or several alternatives; try each, de-duplicated."""
     if isinstance(title, (list, tuple)):
         items = title
     else:
@@ -171,14 +150,10 @@ def _raw_authors(w):
 
 
 def _pick(results, query, year, year_key, accept=None):
-    """Best verified hit for `query` among API results, or None.
-
-    `accept(authors)` is an extra caller check (e.g. "these authors appear in
-    the PDF"); rejected candidates are skipped so a lower-ranked hit can win."""
+    """Best verified hit for `query` among API results, or None."""
     acronym = re.fullmatch(r"[A-Za-z0-9.\-π]{2,12}", query.strip())
     if accept:
-        # An identical, reasonably long title is evidence enough on its own
-        # (papers whose author list sits at the end, e.g. "NVIDIA" on page 1).
+        # An identical, reasonably long title is evidence enough on its own.
         results = [w for w in results
                    if (len(query) >= 25 and _norm(w.get("title")) == _norm(query))
                    or accept(_raw_authors(w))]
@@ -197,8 +172,8 @@ def _pick(results, query, year, year_key, accept=None):
 
 
 def _plausible(cand_title, title):
-    """Guard for DOI hits: a DOI scraped from page 1 may belong to a cited
-    paper, so the record's title must resemble at least one of our titles."""
+    """Guard for DOI hits: a DOI scraped from page 1 may belong to a cited paper, so the record's
+    title must resemble at least one of our titles."""
     qs = [q for q in _queries(title) if len(q.split()) >= 4]   # short names: no evidence
     if not qs:
         return True
@@ -285,8 +260,8 @@ def _openalex_find(title, year, doi, select=_OA_BASE_SELECT, email=None, accept=
         q = urllib.parse.quote(_search_safe(query)[:300])
         if not q:
             continue
-        # title.search needs every word to match (strict); search= ranks by
-        # relevance and tolerates "Estimation" vs "Estimator" style drift.
+        # title.search needs every word to match (strict); search= ranks by relevance and tolerates
+        # "Estimation" vs "Estimator" style drift.
         for url in (f"https://api.openalex.org/works?filter=title.search:{q}"
                     f"&per-page=5&select={select}{mail}",
                     f"https://api.openalex.org/works?search={q}"
@@ -447,8 +422,8 @@ def _crossref_pack(c):
 
 def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None,
            deadline=None):
-    """deadline: seconds the whole lookup may take (interactive use); without
-    one, rate limits are waited out as before (background refreshes)."""
+    """deadline: seconds the whole lookup may take (interactive use); without one, rate limits are
+    waited out as before (background refreshes)."""
     _tl.deadline = time.time() + deadline if deadline else None
     try:
         return _lookup(title, year, doi, provider, email, accept)
@@ -457,14 +432,7 @@ def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=N
 
 
 def _lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None):
-    """Return a result dict (see _*_pack) or None if no confident match.
-
-    `title` may be a string or a list of alternative titles to try in order.
-
-    Raises NetworkError if the internet is unreachable. `provider` chooses the
-    primary source; the other is tried as a fallback when the first finds
-    nothing.
-    """
+    """Return a result dict (see _*_pack) or None if no confident match."""
     if not _queries(title) and not doi:
         return None
     xref = None
@@ -495,12 +463,7 @@ def _lookup(title, year=None, doi=None, provider="openalex", email=None, accept=
 # References (which works a paper cites) — via OpenAlex referenced_works
 # --------------------------------------------------------------------------
 def fetch_references(title, year=None, doi=None, email=None):
-    """Return {"oa_id", "matched_title", "referenced_ids": [...]} or None.
-
-    referenced_ids are bare OpenAlex ids (e.g. "W2741809807"), which dedupe
-    cleanly across papers. OpenAlex coverage is partial for some preprints, so
-    an empty list is a valid (and common) outcome.
-    """
+    """Return {"oa_id", "matched_title", "referenced_ids": [...]} or None."""
     if not _queries(title) and not doi:
         return None
     w = _openalex_find(title, year, doi,
@@ -513,11 +476,7 @@ def fetch_references(title, year=None, doi=None, email=None):
 
 
 def resolve_works(ids, email=None):
-    """Map OpenAlex ids -> metadata dicts, fetched in batches of 50.
-
-    Returns {oa_id: {"title","year","authors","citations","doi","oa_id"}}.
-    Unknown/invalid ids are simply absent from the result.
-    """
+    """Map OpenAlex ids -> metadata dicts, fetched in batches of 50."""
     out = {}
     ids = [i for i in ids if i]
     mail = f"&mailto={urllib.parse.quote(email)}" if email else ""

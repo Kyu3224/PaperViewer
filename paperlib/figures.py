@@ -1,14 +1,4 @@
-"""Main figure of an arXiv paper, for the Discover preview.
-
-1. arXiv's HTML rendering (arxiv.org/html/<id>): the first real <figure> image
-   — on most papers that is the teaser / overview figure.
-2. Fallback: download the PDF and cut out the largest figure on its first
-   pages (an embedded picture, or a cluster of vector drawings).
-
-Results are cached as PNG in ~/Library/Application Support/PaperLibrary/figures
-(kept out of iCloud). Images are decoded and scaled with PyMuPDF, so no
-imaging library is needed and Tk gets plain PNG data.
-"""
+"""Main figure of an arXiv paper, for the Discover preview."""
 from __future__ import annotations
 
 import base64
@@ -110,8 +100,8 @@ def _pdf_figure(pdf_url):
             for pno in range(min(3, len(doc))):
                 page = doc[pno]
                 pa = page.rect.width * page.rect.height
-                # pictures first: a figure is often a grid of several images,
-                # so merge images that (nearly) touch into one block
+                # pictures first: a figure is often a grid of several images, so merge images that
+                # (nearly) touch into one block
                 groups = _merge([fitz.Rect(i["bbox"]) & page.rect
                                  for i in page.get_image_info()], gap=14)
                 cands = [g for g in groups if _figure_like(g, page.rect)]
@@ -190,8 +180,7 @@ def _to_png(data, ext):
 
 
 def fetch(arxiv_id, pdf_url):
-    """Find, cache and return the PNG path of the main figure ('' if none).
-    Network; call from a worker thread."""
+    """Find, cache and return the PNG path of the main figure ('' if none)."""
     c = cached(arxiv_id)
     if c is not None:
         return c

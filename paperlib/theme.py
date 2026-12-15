@@ -1,14 +1,5 @@
-"""Apple Music–style look for the Tk UI.
+"""Apple Music–style look for the Tk UI."""
 
-* Light/dark palette picked from the macOS appearance at launch.
-* ttk is switched to the 'clam' engine (the native 'aqua' theme ignores most
-  colours) and restyled: borderless tables with soft zebra stripes, accent
-  (Apple Music red) selection, flat rounded-looking fields, small grey
-  section headers.
-* RoundButton and Sidebar are Canvas-drawn so they get real rounded pills.
-"""
-
-import os
 import re
 import subprocess
 import sys
@@ -63,16 +54,18 @@ def apply(root, dark=None):
     """Configure palette, fonts and ttk styles for the whole app."""
     P.clear()
     P.update(DARK if (is_dark() if dark is None else dark) else LIGHT)
+    # Tk 9 on macOS draws a point a third larger than Tk 8.6 did (1.33 px), while row heights and
+    # paddings are in pixels, so text got cramped.
     fam = _family(root)
     disp = "SF Pro Display" if "SF Pro Display" in tkfont.families(root) else fam
     F.update({
-        "body": (fam, 13), "small": (fam, 11), "muted": (fam, 12),
-        "bold": (fam, 13, "bold"), "section": (fam, 11, "bold"),
-        "h1": (disp, 26, "bold"), "h2": (disp, 17, "bold"), "icon": (fam, 14),
+        "body": (fam, -13), "small": (fam, -11), "muted": (fam, -12),
+        "bold": (fam, -13, "bold"), "section": (fam, -11, "bold"),
+        "h1": (disp, -26, "bold"), "h2": (disp, -17, "bold"), "icon": (fam, -14),
     })
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
         try:
-            tkfont.nametofont(name).configure(family=fam, size=13)
+            tkfont.nametofont(name).configure(family=fam, size=-13)
         except tk.TclError:
             pass
 
@@ -159,11 +152,7 @@ def apply(root, dark=None):
 
 
 def zebra(tree):
-    """Soft alternating row stripes, Apple Music style, with a visible
-    selection. In Tk 8.6 a tag's background beats the style's 'selected'
-    colour, so a striped row stayed striped (with white text) when
-    selected and the click looked ignored. The selected row's own tags are
-    swapped for a 'selrow' tag while it is selected."""
+    """Soft alternating row stripes, Apple Music style, with a visible selection."""
     tree.tag_configure("odd", background=P["stripe"])
     tree.tag_configure("even", background=P["bg"])
     tree.tag_configure("selrow", background=P["accent"], foreground=P["on_accent"])
@@ -190,7 +179,6 @@ def zebra(tree):
             elif "selrow" not in tree.item(item, "tags"):
                 saved.pop(item)
     tree.bind("<<TreeviewSelect>>", lambda e: (forget(), sync()), add="+")
-    tree._zebra_sync = lambda: (forget(), sync())
 
 
 # --------------------------------------------------------------------------
@@ -214,16 +202,24 @@ class Tooltip:
         self.job = self.widget.after(450, self._show)
 
     def _show(self):
-        if self.tip or not self.widget.winfo_ismapped():
+        # A label placed inside the window, not a Toplevel: on macOS a new window deactivates the
+        # main one, and the next click is then spent re-activating it instead of reaching the
+        # button.
+        w = self.widget
+        if self.tip or not w.winfo_ismapped():
             return
-        x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-        self.tip = tk.Toplevel(self.widget)
-        self.tip.wm_overrideredirect(True)
-        tk.Label(self.tip, text=self.text, bg=P["text"], fg=P["bg"], font=F["small"],
-                 padx=8, pady=3).pack()
+        top = w.winfo_toplevel()
+        self.tip = tk.Label(top, text=self.text, bg=P["text"], fg=P["bg"], font=F["small"],
+                            padx=8, pady=3)
         self.tip.update_idletasks()
-        self.tip.wm_geometry(f"+{x - self.tip.winfo_width() // 2}+{y}")
+        tw, th = self.tip.winfo_reqwidth(), self.tip.winfo_reqheight()
+        x = w.winfo_rootx() - top.winfo_rootx() + w.winfo_width() // 2 - tw // 2
+        y = w.winfo_rooty() - top.winfo_rooty() + w.winfo_height() + 6
+        if y + th > top.winfo_height() - 4:                 # no room below: go above
+            y = w.winfo_rooty() - top.winfo_rooty() - th - 6
+        x = max(4, min(x, top.winfo_width() - tw - 4))
+        self.tip.place(x=x, y=y)
+        self.tip.lift()
 
     def _hide(self, _e=None):
         if self.job:
@@ -266,20 +262,6 @@ class RoundButton(tk.Canvas):
             self.command()
 
 
-# Click diagnostics: a small local log, rotated (never leaves this Mac).
-_CLICK_LOG = os.path.expanduser("~/Library/Application Support/PaperLibrary/clicks.log")
-
-
-def clicklog(msg):
-    try:
-        if os.path.exists(_CLICK_LOG) and os.path.getsize(_CLICK_LOG) > 512 * 1024:
-            os.replace(_CLICK_LOG, _CLICK_LOG + ".1")
-        with open(_CLICK_LOG, "a") as f:
-            f.write(f"{time.time():.3f} {msg}\n")
-    except OSError:
-        pass
-
-
 _cg_since = None
 
 
@@ -303,14 +285,14 @@ def _seconds_since_mouse_down():
 
 
 def _activated_by_mouse():
-    """True when the most recent user input before activation was a click
-    (not ⌘-Tab / a key) and recent."""
+    """True when the most recent user input before activation was a click (not ⌘-Tab / a key) and
+    recent."""
     m = _seconds_since_mouse_down()
     if m is None:
         return False, "no CoreGraphics"
     k = min(x for x in (_since(10), _since(12), 1e9) if x is not None)  # keyDown, flags
-    # Replay at the *current* pointer position, so only when the click was
-    # recent enough that the pointer is still where it clicked.
+    # Replay at the *current* pointer position, so only when the click was recent enough that the
+    # pointer is still where it clicked.
     return (m < 0.9 and m < k), f"mouse={m:.2f}s key={k:.2f}s"
 
 
@@ -328,8 +310,8 @@ def _latin_key(e):
     """Latin letter of the physical key pressed, whatever the input source."""
     ks = e.keysym or ""
     ch = e.char or ""
-    # The ⌘ key itself, other modifiers, and anything already Latin (Tk's own
-    # bindings handle those) are left alone. Only a Hangul character counts.
+    # The ⌘ key itself, other modifiers, and anything already Latin (Tk's own bindings handle
+    # those) are left alone.
     if ks.startswith(("Meta", "Shift", "Control", "Alt", "Option", "Super", "Caps")):
         return None
     if (len(ks) == 1 and ks.isascii()) or (len(ch) == 1 and ch.isascii()):
@@ -344,9 +326,7 @@ def _latin_key(e):
 
 
 def enable_shortcuts_any_layout(root):
-    """⌘V/⌘C/⌘X/⌘A/⌘Z (and ⌘I etc.) also with the Korean input source on.
-    Tk matches shortcuts by the typed character, so with 한글 active ⌘V
-    arrives as ⌘ㅍ and nothing happens. Re-send it as the Latin shortcut."""
+    """⌘V/⌘C/⌘X/⌘A/⌘Z (and ⌘I etc.) also with the Korean input source on."""
     if sys.platform != "darwin":
         return
 
@@ -354,7 +334,6 @@ def enable_shortcuts_any_layout(root):
         letter = _latin_key(e)
         if not letter:
             return
-        clicklog(f"cmd-key keysym={e.keysym!r} char={e.char!r} keycode={e.keycode} -> {letter}")
         w = e.widget
         virt = {"v": "<<Paste>>", "c": "<<Copy>>", "x": "<<Cut>>", "z": "<<Undo>>",
                 "a": "<<SelectAll>>"}.get(letter)
@@ -375,18 +354,34 @@ def enable_shortcuts_any_layout(root):
 
 
 def enable_first_click(root):
-    """Tk on macOS swallows the click that brings an inactive window to the
-    front (other apps, e.g. Firefox tabs, act on it). When the window was
-    activated by a mouse-down, replay that click on the widget under the
-    pointer unless Tk delivers it itself."""
+    """Replay the click that activated the window, which Tk on macOS swallows."""
     if sys.platform != "darwin":
         return
-    state = {"pending": False}
+    # quiet for the first seconds: the double-click that launched the app (Dock, Finder alias) must
+    # not be replayed onto the first screen
+    state = {"pending": False, "last_tk_click": 0.0,
+             "quiet_until": time.monotonic() + 2.5}
 
     def real_press(e):
-        if state["pending"]:
-            clicklog(f"tk delivered the click itself ({str(e.widget)[-30:]})")
         state["pending"] = False
+        state["last_tk_click"] = time.monotonic()
+
+    # Closing a native dialog (askyesno, file pickers…) re-activates the main window right after a
+    # mouse-down that the dialog consumed: that click must not be replayed on whatever lies under
+    # the pointer.
+    from tkinter import messagebox, commondialog
+
+    def quiet(fn):
+        def wrapper(*a, **k):
+            try:
+                return fn(*a, **k)
+            finally:
+                state["quiet_until"] = time.monotonic() + 1.0
+        return wrapper
+    if not getattr(messagebox._show, "_pl_quiet", False):
+        messagebox._show = quiet(messagebox._show)
+        messagebox._show._pl_quiet = True
+        commondialog.Dialog.show = quiet(commondialog.Dialog.show)
 
     def replay(top, x, y):
         if not state["pending"]:
@@ -397,10 +392,8 @@ def enable_first_click(root):
         except tk.TclError:                     # window closed meanwhile
             return
         if w is None:
-            clicklog("replay: nothing under the pointer")
             return
         lx, ly = x - w.winfo_rootx(), y - w.winfo_rooty()
-        clicklog(f"replay click on {str(w)[-30:]} at {lx},{ly}")
         w.event_generate("<ButtonPress-1>", x=lx, y=ly, rootx=x, rooty=y)
         w.event_generate("<ButtonRelease-1>", x=lx, y=ly, rootx=x, rooty=y)
 
@@ -408,9 +401,13 @@ def enable_first_click(root):
         # every window of the app: main window, Discover, dialogs
         if not isinstance(e.widget, (tk.Tk, tk.Toplevel)):
             return
-        ok, why = _activated_by_mouse()
-        clicklog(f"activate {e.widget} by_mouse={ok} ({why})")
+        now = time.monotonic()
+        if now < state["quiet_until"]:          # a dialog of ours just closed
+            return
+        ok, _ = _activated_by_mouse()
         if not ok:                              # keyboard (⌘-Tab) or Dock
+            return
+        if now - state["last_tk_click"] < 0.9:  # Tk already got that click
             return
         top = e.widget
         x, y = top.winfo_pointerxy()
@@ -419,16 +416,44 @@ def enable_first_click(root):
 
     root.bind_all("<Activate>", activated, add="+")
     root.bind_all("<ButtonPress-1>", real_press, add="+")
+    root.bind_all("<ButtonRelease-1>",
+                  lambda e: state.__setitem__("last_tk_click", time.monotonic()), add="+")
+
+
+TK9 = tk.TkVersion >= 9.0
+
+
+def bind_scroll(widget, scroll_px):
+    """Vertical scrolling for a custom-drawn widget: scroll_px(n) moves the view n pixels (positive
+    = down)."""
+    def wheel(e):
+        if TK9:
+            px = -e.delta / 4                         # Tk 9: 120 per notch → 30 px
+        elif abs(e.delta) >= 120:
+            px = -e.delta / 120 * 40                  # Windows-style notches
+        else:
+            px = -e.delta * 4                         # Tk 8.6 on macOS
+        if px:
+            scroll_px(int(px) or (1 if px > 0 else -1))
+        return "break"
+
+    def touchpad(e):
+        try:
+            dx, dy = (float(v) for v in
+                      widget.tk.splitlist(widget.tk.call("tk::PreciseScrollDeltas", e.delta)))
+        except (tk.TclError, ValueError):
+            return "break"
+        if dy:
+            scroll_px(int(round(-dy)) or (1 if dy < 0 else -1))
+        return "break"
+
+    widget.bind("<MouseWheel>", wheel)
+    if TK9:
+        widget.bind("<TouchpadScroll>", touchpad)
 
 
 class Sidebar(tk.Frame):
-    """Scrollable list of sections and items with rounded selection pills.
-
-    set_items([("Library", [(iid, icon, label, count), ...]), ...])
-    on_select(iid) is called when the user clicks an item.
-    A section whose title ends with '…' shows only its first `collapse` items
-    plus a 'Show all' toggle.
-    """
+    """Scrollable list of sections and items with rounded selection pills."""
 
     ROW = 30
     HEAD = 30
@@ -437,8 +462,8 @@ class Sidebar(tk.Frame):
         super().__init__(parent, bg=P["sidebar"])
         self.on_select = on_select
         self.collapse = collapse
-        # yscrollincrement=1: scroll in pixels, not in 1/10-of-a-page jumps, so
-        # trackpad (and its inertia) never yanks rows from under the pointer
+        # yscrollincrement=1: scroll in pixels, not in 1/10-of-a-page jumps, so trackpad (and its
+        # inertia) never yanks rows from under the pointer
         self.canvas = tk.Canvas(self, bg=P["sidebar"], highlightthickness=0, bd=0,
                                 yscrollincrement=1)
         self.canvas.pack(fill="both", expand=True)
@@ -450,14 +475,12 @@ class Sidebar(tk.Frame):
         self.canvas.bind("<Configure>", self._on_configure)
         self.canvas.bind("<Motion>", self._motion)
         self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
-        # Select on press (like Firefox tabs). Tk 8.6.12 on macOS sometimes
-        # drops the press of a very light/short trackpad click and delivers
-        # only the release, so the release acts as a fallback.
+        # Select on press (like Firefox tabs).
         self._pressed = False
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Double-1>", self._press)
-        self.canvas.bind("<MouseWheel>", self._wheel)
+        bind_scroll(self.canvas, lambda px: self.canvas.yview_scroll(px, "units"))
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-40, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(40, "units"))
         self._cursor = ""
@@ -479,11 +502,6 @@ class Sidebar(tk.Frame):
         if notify:
             self.on_select(iid)
 
-    def _wheel(self, e):
-        # macOS sends small deltas (trackpad: a few px per event); Windows
-        # sends multiples of 120 per wheel notch.
-        d = e.delta / 120 * 40 if abs(e.delta) >= 120 else e.delta * 4
-        self.canvas.yview_scroll(int(-d) or (-1 if d > 0 else 1), "units")
 
     def redraw(self):
         c = self.canvas
@@ -491,7 +509,11 @@ class Sidebar(tk.Frame):
         w = max(c.winfo_width(), 180)
         y = 8
         self._rows = []
-        for title, items in self.sections:
+        for sec in self.sections:
+            title, items = sec[0], sec[1]
+            if title == "::tabs":                # segmented control: [(key, label)], active
+                y = self._draw_tabs(c, w, y, items, sec[2])
+                continue
             collapsible = title.endswith("…")
             label = title.rstrip("…").upper()
             c.create_text(18, y + self.HEAD - 9, text=label, anchor="sw",
@@ -533,6 +555,29 @@ class Sidebar(tk.Frame):
         self._width = w
         self._draw_hover()
 
+    def _draw_tabs(self, c, w, y, tabs, active):
+        y += 6
+        x0, x1, h = 12, w - 12, 28
+        _round_rect(c, x0, y, x1, y + h, 8, fill=P["pill"], outline="")
+        seg = (x1 - x0) / len(tabs)
+        fam = F["small"][0]
+        for k, (key, label) in enumerate(tabs):
+            sx0, sx1 = x0 + k * seg, x0 + (k + 1) * seg
+            on = key == active
+            if on:
+                _round_rect(c, sx0 + 2, y + 2, sx1 - 2, y + h - 2, 7, fill=P["bg"],
+                            outline=P["sep"])
+            # largest font (12 → 9 pt) whose label fits inside its segment
+            room = seg - 10
+            for size in (-12, -11, -10, -9):
+                font = (fam, size, "bold") if on else (fam, size)
+                if tkfont.Font(font=font).measure(label) <= room:
+                    break
+            c.create_text((sx0 + sx1) / 2, y + h / 2, text=label,
+                          fill=P["text"] if on else P["muted"], font=font)
+            self._rows.append((y, y + h, "tab", (key, sx0, sx1)))
+        return y + h + 4
+
     def _draw_hover(self):
         """Hover pill only: cheap, no full redraw on every mouse move."""
         c = self.canvas
@@ -550,6 +595,10 @@ class Sidebar(tk.Frame):
         y = self.canvas.canvasy(e.y)
         for y1, y2, kind, payload in self._rows:
             if y1 <= y < y2:
+                if kind == "tab":
+                    if payload[1] <= e.x < payload[2]:
+                        return kind, payload[0]
+                    continue
                 return kind, payload
         return None, None
 
@@ -567,13 +616,10 @@ class Sidebar(tk.Frame):
             self.canvas.configure(cursor=cur)
 
     def _press(self, e):
-        clicklog(f"sidebar press y={e.y} -> {self._hit(e)[1]}")
         self._pressed = True
         self._click(e)
 
     def _release(self, e):
-        if not self._pressed:
-            clicklog(f"sidebar release without press y={e.y} -> {self._hit(e)[1]}")
         if not self._pressed:                   # press was lost: act now
             self._click(e)
         self._pressed = False
@@ -582,6 +628,9 @@ class Sidebar(tk.Frame):
         kind, payload = self._hit(e)
         if kind == "item":
             self.select(payload, notify=True)
+        elif kind == "tab":
+            self.on_select("tab::" + payload)
+            self.canvas.yview_moveto(0)
         elif kind == "toggle":
             self._expanded ^= {payload}
             self.redraw()

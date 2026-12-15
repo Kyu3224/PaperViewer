@@ -1,9 +1,4 @@
-"""Walk the library root, extract metadata, and sync it into the database.
-
-The scan is non-destructive (it only reads PDFs) and incremental: a PDF whose
-size and mtime are unchanged since the last scan is skipped, so re-scanning a
-large library is fast.
-"""
+"""Walk the library root, extract metadata, and sync it into the database."""
 
 import os
 
@@ -34,11 +29,7 @@ def _iter_pdfs(root):
 
 
 def scan(lib, progress=None, force=False):
-    """Sync the library on disk into `lib` (a db.Library).
-
-    `progress(done, total, label)` is called as work proceeds. Returns a summary
-    dict with counts of added / updated / skipped / missing papers.
-    """
+    """Sync the library on disk into `lib` (a db.Library)."""
     root = lib.root
     items = list(_iter_pdfs(root))
     total = len(items)

@@ -1,12 +1,4 @@
-"""Chat with Claude about one paper (the reader's side panel).
-
-Backends, as in claude_suggest: the installed Claude Code CLI (headless,
-`claude -p`, no tools, resumed per turn with --resume) under the account it is
-signed in with; otherwise the Claude API with the key from Settings.
-
-What is sent: the paper's extracted text (first turn), its title/authors/year,
-and the questions typed in the panel. Nothing else from the library.
-"""
+"""Chat with Claude about one paper (the reader's side panel)."""
 from __future__ import annotations
 
 import json
@@ -20,16 +12,29 @@ MAX_CHARS = 300_000            # ~75k tokens of paper text; longer papers are cu
 
 SYSTEM = """You help a robotics / machine-learning researcher read one paper. \
 The paper's full text is given in the first message (extracted from the PDF, so \
-figures are missing and equations may be garbled). Answer from the paper; when \
+figures are missing and equations may be garbled); images of pages or regions \
+are attached when the reader asks about them. Answer from the paper; when \
 something is not in it, say so, and mark your own background knowledge as such. \
 Quote or name the section, figure or equation number when it helps the reader \
-find the spot. Reply in the language the user writes in. Keep answers compact: \
+find the spot. {language} Keep answers compact: \
 short paragraphs and "- " bullets, plain text, no headings, no bold."""
+
+LANGUAGES = {
+    "Korean": "Always answer in Korean (한국어), whatever language the question or the "
+              "paper is in; keep technical terms, method names and equations in English "
+              "where Korean researchers would.",
+    "English": "Always answer in English.",
+    "Auto": "Reply in the language the user writes in.",
+}
+
+
+def system_prompt(language="Korean"):
+    return SYSTEM.format(language=LANGUAGES.get(language, LANGUAGES["Korean"]))
 
 
 def chat_dir():
-    """Fixed working dir for Claude Code chats, so sessions can be resumed and
-    stay out of the user's own projects."""
+    """Fixed working dir for Claude Code chats, so sessions can be resumed and stay out of the
+    user's own projects."""
     d = os.path.join(config.support_dir(), "claude-chat")
     os.makedirs(d, exist_ok=True)
     return d
@@ -45,39 +50,49 @@ def paper_text(pdf_bytes):
 
 
 class ChatSession:
-    """One conversation about one paper. send() runs in a worker thread and
-    reports through callbacks (called from that thread)."""
+    """One conversation about one paper."""
 
-    def __init__(self, title, authors, year, pdf_bytes):
+    def __init__(self, title, authors, year, pdf_bytes, session_id=None, prior=None,
+                 language="Korean"):
+        self.system = system_prompt(language)
         self.title, self.authors, self.year = title, authors or [], year
         self._pdf = pdf_bytes
         self._text = None
-        self.session_id = None          # Claude Code session
+        self.session_id = session_id
+        self.prior = [t for t in (prior or []) if t and t[1]]
         self.history = []               # API messages
         self.proc = None
         self.busy = False
         self.truncated = False
+        self.via = None
 
     def _header(self):
         a = ", ".join(self.authors[:6]) + (" et al." if len(self.authors) > 6 else "")
         return f"Title: {self.title}\nAuthors: {a or 'unknown'}\nYear: {self.year or 'unknown'}"
 
-    def _first_prompt(self, question):
+    def _paper_block(self):
         if self._text is None:
             self._text, self.truncated = paper_text(self._pdf)
-        return (f"<paper>\n{self._header()}\n\n{self._text}\n</paper>\n\n{question}")
+        block = f"<paper>\n{self._header()}\n\n{self._text}\n</paper>"
+        if self.prior:
+            convo = "\n\n".join(f"Q: {q}\nA: {a}" for q, a in self.prior[-12:])
+            block += ("\n\n<earlier_conversation>\nWe already discussed this paper:\n\n"
+                      f"{convo}\n</earlier_conversation>")
+        return block
 
-    def send(self, question, on_delta, on_done):
-        """on_delta(text) for streamed text; on_done(error_or_None)."""
+    def send(self, question, on_delta, on_done, images=()):
+        """images: base64 PNG strings to attach."""
         self.busy = True
 
         def run():
             err = None
             try:
                 if claude_suggest.backend() == "code":
-                    self._send_code(question, on_delta)
+                    self.via = "Claude Code"
+                    self._send_code(question, images, on_delta)
                 elif claude_suggest.api_key():
-                    self._send_api(question, on_delta)
+                    self.via = "Claude API"
+                    self._send_api(question, images, on_delta)
                 else:
                     err = ("Claude Code was not found and no API key is set "
                            "(Settings → Claude API key…).")
@@ -94,25 +109,39 @@ class ChatSession:
         if p and p.poll() is None:
             p.terminate()
 
+    @staticmethod
+    def _content(text, images):
+        return [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": b}} for b in images] + \
+               [{"type": "text", "text": text}]
+
     # ---- Claude Code (headless) ----
-    def _send_code(self, question, on_delta):
+    def _send_code(self, question, images, on_delta):
+        if self.session_id:
+            try:
+                return self._run_code(question, images, on_delta, resume=True)
+            except _ResumeFailed:
+                self.session_id = None          # session gone: start over with context
+        text = f"{self._paper_block()}\n\n{question}"
+        return self._run_code(text, images, on_delta, resume=False)
+
+    def _run_code(self, text, images, on_delta, resume):
         exe = claude_suggest.claude_code_path()
         home = os.path.expanduser("~")
         env = dict(os.environ)
         env["PATH"] = os.pathsep.join([f"{home}/.local/bin", "/opt/homebrew/bin",
                                        "/usr/local/bin", "/usr/bin", "/bin", env.get("PATH", "")])
-        cmd = [exe, "-p", "--output-format", "stream-json", "--verbose",
-               "--include-partial-messages", "--tools", "", "--strict-mcp-config",
-               "--effort", "medium", "--system-prompt", SYSTEM]
-        if self.session_id:
+        cmd = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--include-partial-messages", "--tools", "",
+               "--strict-mcp-config", "--effort", "medium", "--system-prompt", self.system]
+        if resume:
             cmd += ["--resume", self.session_id]
-            prompt = question
-        else:
-            prompt = self._first_prompt(question)
+        msg = {"type": "user", "message": {"role": "user",
+                                            "content": self._content(text, images)}}
         self.proc = p = subprocess.Popen(cmd, cwd=chat_dir(), env=env, text=True,
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE, bufsize=1)
-        p.stdin.write(prompt)
+        p.stdin.write(json.dumps(msg) + "\n")
         p.stdin.close()
         result, got_text = None, False
         for line in p.stdout:
@@ -132,8 +161,11 @@ class ChatSession:
         p.wait()
         if p.returncode and p.returncode < 0:
             raise RuntimeError("Stopped.")
+        err_txt = (p.stderr.read() or "").strip()
+        if resume and not got_text and (not result or result.get("is_error")):
+            raise _ResumeFailed()
         if not result:
-            msg = (p.stderr.read() or "").strip().splitlines()
+            msg = err_txt.splitlines()
             raise RuntimeError("Claude Code failed" + (f": {msg[-1][:200]}" if msg else ".")
                                + " Is it signed in? Run `claude` once in Terminal.")
         self.session_id = result.get("session_id") or self.session_id
@@ -143,18 +175,17 @@ class ChatSession:
             on_delta(result["result"])
 
     # ---- Claude API (key from Settings) ----
-    def _send_api(self, question, on_delta):
+    def _send_api(self, question, images, on_delta):
         anthropic, client = claude_suggest._client()
         if not self.history:
-            content = [{"type": "text", "text": self._first_prompt(""),
-                        "cache_control": {"type": "ephemeral"}},
-                       {"type": "text", "text": question}]
+            content = [{"type": "text", "text": self._paper_block(),
+                        "cache_control": {"type": "ephemeral"}}] + self._content(question, images)
         else:
-            content = question
+            content = self._content(question, images)
         self.history.append({"role": "user", "content": content})
         try:
             with client.beta.messages.stream(
-                    model=claude_suggest.MODEL, max_tokens=16000, system=SYSTEM,
+                    model=claude_suggest.MODEL, max_tokens=16000, system=self.system,
                     messages=self.history, output_config={"effort": "medium"},
                     betas=["server-side-fallback-2026-07-01"], fallbacks="default") as stream:
                 for text in stream.text_stream:
@@ -170,3 +201,7 @@ class ChatSession:
             self.history.pop()
             raise RuntimeError("Claude declined to answer this.")
         self.history.append({"role": "assistant", "content": msg.content})
+
+
+class _ResumeFailed(Exception):
+    pass

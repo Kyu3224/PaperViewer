@@ -6,6 +6,7 @@ reorg-log.json
 
 # Python / build
 .venv/
+.venv313/
 __pycache__/
 *.pyc
 build/

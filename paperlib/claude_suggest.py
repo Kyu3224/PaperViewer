@@ -1,13 +1,4 @@
-"""Ask Claude which category (folder) a new paper belongs in.
-
-Two ways to reach Claude, tried in this order:
-1. Claude Code installed on this Mac (`claude -p`, headless): runs under the
-   account Claude Code is signed in with; no API key needed.
-2. The Claude API with a key saved in Settings (or ANTHROPIC_API_KEY).
-
-What is sent: the new paper's title and abstract, the library's category
-names, and a few example titles per category. Nothing else.
-"""
+"""Ask Claude which category (folder) a new paper belongs in."""
 from __future__ import annotations
 
 import json
@@ -160,8 +151,7 @@ def _library_outline(lib):
 
 
 def _finish(out, existing):
-    """Normalise Claude's answer. Adds: category (the recommended pick),
-    is_new, confidence, and new_name (a proposed new folder or "")."""
+    """Normalise Claude's answer."""
     def find(name):
         return next((c for c in existing if c.lower() == (name or "").strip().lower()), None)
     ex = out.get("existing", "").strip()
@@ -228,10 +218,7 @@ def _clean_meta(m):
 
 
 def suggest(lib, title, abstract=None, page_text=None):
-    """Returns dict(category, is_new, confidence, reason, via[, metadata]).
-    With page_text (first page(s) of the PDF), Claude also reads the paper's
-    metadata in the same call. Network call; run it in a worker thread.
-    Raises ClaudeUnavailable."""
+    """Returns dict(category, is_new, confidence, reason, via[, metadata])."""
     outline, existing = _library_outline(lib)
     paper = f"Title: {title}\n\nAbstract: {(abstract or '(not available)')[:4000]}"
     prompt = f"<folders>\n{outline}\n</folders>\n\n<paper>\n{paper}\n</paper>"

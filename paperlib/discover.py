@@ -1,15 +1,4 @@
-"""Discover: recent arXiv papers from people and groups you follow.
-
-* Follows live in the DB (`discover_follow`): a name (as it appears on
-  papers), a group label and an on/off switch. A starter list of well-known
-  robotics researchers is seeded on first use; "Suggested from your library"
-  offers the authors you already read most.
-* "Refresh" queries the arXiv API (free, no key, no daily quota): followed
-  names are OR-ed together a few at a time, restricted to the chosen period
-  and to robotics/ML categories (which also filters out namesakes in other
-  fields). Results are cached in `discover_works`, so browsing is offline.
-* Papers already in the library (same arXiv id or title) are hidden.
-"""
+"""Discover: recent arXiv papers from people and groups you follow."""
 
 import html
 import json
@@ -53,8 +42,7 @@ DEFAULT_FOLLOWS = [
 ]
 LIBRARY_GROUP = "From your library"
 
-# Robotics / ML categories. Restricting to these keeps namesakes from physics,
-# biology, ... out of the results.
+# Robotics / ML categories.
 CATEGORIES = ["cs.RO", "cs.LG", "cs.AI", "cs.CV", "cs.SY", "eess.SY", "cs.MA", "cs.GR"]
 
 API = "https://export.arxiv.org/api/query"
@@ -151,8 +139,8 @@ def _clean(fragment):
 
 
 def short_affiliation(aff):
-    """'Research Director, Inria - École Normale Supérieure' -> 'Inria - École
-    Normale Supérieure' (drop a leading job title)."""
+    """'Research Director, Inria - École Normale Supérieure' -> 'Inria - École Normale Supérieure'
+    (drop a leading job title)."""
     if not aff:
         return ""
     parts = [p.strip() for p in aff.split(",") if p.strip()]
@@ -165,8 +153,7 @@ def short_affiliation(aff):
 
 
 def scholar_profile(text):
-    """Fetch a Google Scholar profile. Returns dict(name, affiliation,
-    scholar_id, titles). Raises DiscoverError."""
+    """Fetch a Google Scholar profile."""
     uid = scholar_id_from(text)
     if not uid:
         raise DiscoverError("That is not a Google Scholar profile link "
@@ -225,8 +212,8 @@ def library_author_suggestions(lib, limit=12):
 # arXiv
 # --------------------------------------------------------------------------
 def _name_key(s):
-    """'Hae-Won Park' / 'Hae Won Park' / 'Haewon Park' -> comparable key
-    (first-name letters joined + last name)."""
+    """'Hae-Won Park' / 'Hae Won Park' / 'Haewon Park' -> comparable key (first-name letters joined
+    + last name)."""
     s = unicodedata.normalize("NFKD", s or "")
     s = "".join(c for c in s if not unicodedata.combining(c)).lower()
     parts = re.findall(r"[a-z]+", s)
@@ -287,8 +274,7 @@ def _parse(entry):
 
 
 def refresh(lib, months=6, progress=None):
-    """Fetch recent papers of every enabled follow into the cache.
-    Returns the number of papers cached. Raises DiscoverError."""
+    """Fetch recent papers of every enabled follow into the cache."""
     say = progress or (lambda *_: None)
     active = [f for f in follows(lib) if f["enabled"]]
     if not active:
@@ -345,9 +331,7 @@ def refresh(lib, months=6, progress=None):
 # recommendations
 # --------------------------------------------------------------------------
 def recommendations(lib, follow_ids=None, sort="newest", include_owned=False):
-    """Cached papers, optionally limited to some follows. Papers already in
-    the library are left out, or with include_owned kept and marked
-    r["owned"] = paper id. sort: newest | relevant."""
+    """Cached papers, optionally limited to some follows."""
     have_arxiv = {}
     for pid, doi in lib.conn.execute("SELECT id, doi FROM papers WHERE doi LIKE '%arxiv%'"):
         m = re.search(r"arxiv\.(\d{4}\.\d{4,5})", doi or "", re.IGNORECASE)

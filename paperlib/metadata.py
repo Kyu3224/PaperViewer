@@ -1,14 +1,4 @@
-"""Best-effort metadata extraction from a PDF.
-
-Strategy, in order of preference:
-  1. Trust the embedded PDF /Title and /Author fields when they look real.
-  2. Otherwise inspect the first page: the title is usually the run of text in
-     the largest font near the top; authors are the line(s) just below it.
-  3. Always fall back to a human-readable title derived from the filename.
-
-Everything here is heuristic and meant to be corrected by hand in the app, so we
-favour "usually right" over "clever but fragile".
-"""
+"""Best-effort metadata extraction from a PDF."""
 
 import functools
 import html
@@ -111,15 +101,11 @@ def _sig_words(s):
 
 
 def filename_query(filename):
-    """Best guess at the real title from a hand-written file name.
-
-    'MPO-Maximum a posteriori policy optimization.pdf' -> 'Maximum a posteriori
-    policy optimization'; 'PPO.pdf' -> 'PPO'.
-    """
+    """Best guess at the real title from a hand-written file name."""
     stem = clean_filename_title(filename)
     stem = re.sub(r"^\[[^\]]*\]\s*", "", stem)      # "[2008 Featherstone] ..."
-    # "MPO-Maximum ..." has a short-name prefix; "On-manifold ..." is just a
-    # hyphenated word (lower-case right after the dash), so leave it alone.
+    # "MPO-Maximum ..." has a short-name prefix; "On-manifold ..." is just a hyphenated word
+    # (lower-case right after the dash), so leave it alone.
     m = re.match(r"^([A-Za-z0-9.]{1,12})\s?-\s?([^a-z].{11,})$", stem)
     if m and " " not in m.group(1):
         stem = m.group(2)
@@ -137,8 +123,7 @@ _ABBREV = [("MADRL", "Multi-Agent Deep Reinforcement Learning"),
 
 
 def _expand_abbrev(s):
-    """'... Approximate RL' -> '... Approximate Reinforcement Learning' (only
-    inside longer names; a bare 'PPO' or 'MARL' stays as it is)."""
+    """'..."""
     if len(s.split()) < 3:
         return s
     for ab, full in _ABBREV:
@@ -147,10 +132,7 @@ def _expand_abbrev(s):
 
 
 def title_agrees_with_filename(title, filename):
-    """False when a descriptive file name clearly names a different paper.
-
-    Short / acronym file names (PPO.pdf) carry no evidence, so they agree.
-    """
+    """False when a descriptive file name clearly names a different paper."""
     fw = _sig_words(clean_filename_title(filename))
     if len(fw) < 4:
         return True
@@ -246,9 +228,7 @@ def _extract_from_layout(page):
     if not lines:
         return None, []
 
-    # Title: the largest-font line(s) in the top portion of the page. We first
-    # drop noise lines (arXiv watermarks, emails, affiliations) so a large
-    # watermark can't outrank the real title.
+    # Title: the largest-font line(s) in the top portion of the page.
     page_h = page.rect.height or 1000
     top_lines = [ln for ln in lines if ln[1] < page_h * 0.55]
     if not top_lines:
@@ -261,9 +241,9 @@ def _extract_from_layout(page):
         return None, []
     max_size = max(ln[0] for ln in title_cands)
 
-    # The title may wrap over several lines whose sizes differ slightly
-    # (24.8pt then 23.9pt): start at the first largest-font line and keep
-    # adding lines that are nearly as large and directly below it.
+    # The title may wrap over several lines whose sizes differ slightly (24.8pt then 23.9pt): start
+    # at the first largest-font line and keep adding lines that are nearly as large and directly
+    # below it.
     ordered = sorted(title_cands, key=lambda x: x[1])
     title_parts = []
     title_y = None
@@ -289,8 +269,8 @@ def _extract_from_layout(page):
     title = re.sub(r"\s+", " ", " ".join(title_parts)).strip()
     title = re.sub(r"\s+[a-z*†‡]$", "", title)          # trailing footnote mark
 
-    # Authors: accumulate name-like lines just below the title until we hit an
-    # affiliation / email / abstract line (handles one-name-per-line layouts).
+    # Authors: accumulate name-like lines just below the title until we hit an affiliation / email
+    # / abstract line (handles one-name-per-line layouts).
     authors = []
     if title_y is not None:
         below = sorted([ln for ln in lines if ln[1] > title_y + 0.5],
@@ -347,9 +327,8 @@ def extract(path):
                 first_text = first_text + "\n" + (page.get_text("text") or "")
             layout_title, layout_authors = _extract_from_layout(page)
 
-        # --- title ---
-        # A misnamed file is still the paper on its pages: trust the embedded
-        # title when the first page agrees with it, even if the name does not.
+        # --- title --- A misnamed file is still the paper on its pages: trust the embedded title
+        # when the first page agrees with it, even if the name does not.
         emb_ok = _looks_like_real_title(emb_title) and (
             title_agrees_with_filename(emb_title, filename)
             or (layout_title and _sig_words(emb_title) and
@@ -442,14 +421,8 @@ def _surname(name):
 
 
 def authors_on_page(path, authors, pages=1):
-    """Sanity check for an online match: are its authors on the PDF's first
-    page (the title/author block, before any reference list)?
-
-    Passes when the first author's surname is there, or at least two of the
-    first five authors' surnames are. Group names ("... Team") are ignored.
-    No author data or broken font encoding -> True (can't judge); a page with
-    almost no text -> False, so only an exact title match can be accepted.
-    """
+    """Sanity check for an online match: are its authors on the PDF's first page (the title/author
+    block, before any reference list)?"""
     names = [a for a in (authors or []) if a and not _NOT_A_NAME.search(a)][:5]
     if not names or fitz is None or not path or not os.path.exists(path):
         return True
@@ -458,8 +431,8 @@ def authors_on_page(path, authors, pages=1):
             r"(copyright notice|accepted for publication|personal use of this material)", hay):
         hay = _folded_pages(path, pages + 1, os.path.getmtime(path))   # cover sheet
     if hay is None or len(hay.strip()) < 200:
-        # Title slide / image-only scan: nothing to check against, so only an
-        # exact title match (handled by the caller) may be trusted.
+        # Title slide / image-only scan: nothing to check against, so only an exact title match
+        # (handled by the caller) may be trusted.
         return False
     if _unreadable(path):
         return True          # broken font encoding: the text is not evidence

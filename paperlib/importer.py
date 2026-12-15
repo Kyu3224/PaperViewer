@@ -1,17 +1,4 @@
-"""Add a paper from a URL: download, identify, suggest a category, file it.
-
-The flow is split so the UI can show a confirmation step in between:
-
-    pending = fetch(url, lib)        # download + metadata + category ranking
-    ...user reviews / edits pending.title, .category, .filename...
-    pid = commit(pending, lib)       # move into <category>/<filename>, index it
-    discard(pending)                 # or throw the download away
-
-Category suggestions come from the library itself: the new paper's title and
-abstract are compared (TF-IDF cosine) with every paper already filed, and the
-categories of the most similar papers win. So suggestions follow however you
-have organised your folders, with no fixed taxonomy. Standard library only.
-"""
+"""Add a paper from a URL: download, identify, suggest a category, file it."""
 
 import math
 import os
@@ -90,11 +77,7 @@ def _url_filename(url):
 
 
 def download(url, progress=None):
-    """Download `url` to a private temp dir. Returns the file path.
-
-    Checks the bytes really are a PDF (servers love to return an HTML login or
-    cookie page with status 200) and enforces MAX_BYTES.
-    """
+    """Download `url` to a private temp dir."""
     url = normalize_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": _UA,
                                                "Accept": "application/pdf,*/*"})
@@ -203,16 +186,13 @@ class _Index:
         return out
 
 
-# Leave-one-out on the library (250 papers): nearest papers alone 67 % top-1;
-# blended with category centroids 71 %. The top score is well calibrated:
-# >= 0.5 was right 92 % of the time, below that only ~50 %.
+# Leave-one-out on the library (250 papers): nearest papers alone 67 % top-1; blended with category
+# centroids 71 %.
 CONFIDENT = 0.5
 
 
 def suggest_categories(lib, title, abstract=None, k=10, exclude_id=None):
-    """Rank existing categories for a paper. Returns [(category, score 0..1)],
-    scores summing to 1: half from the k most similar papers, half from how
-    close the paper is to each category as a whole."""
+    """Rank existing categories for a paper."""
     idx = _Index(lib, exclude_id)
     if not idx.docs:
         return []
@@ -230,8 +210,7 @@ def suggest_categories(lib, title, abstract=None, k=10, exclude_id=None):
 
 
 def library_similarity(lib, titles, k=5):
-    """How close each title is to what you already collect (mean of the top-k
-    cosine similarities), for ranking recommendations."""
+    """How close each title is to the library (mean top-k cosine similarity)."""
     idx = _Index(lib)
     if not idx.docs:
         return [0.0] * len(titles)
@@ -246,8 +225,8 @@ def library_similarity(lib, titles, k=5):
 # Naming + duplicate check
 # --------------------------------------------------------------------------
 def make_filename(title, fallback):
-    """'MVSAnywhere: Zero-Shot Multi-View Stereo' -> 'MVSAnywhere-Zero-Shot
-    Multi-View Stereo.pdf' (the 'Short-Long title' style used in the library)."""
+    """'MVSAnywhere: Zero-Shot Multi-View Stereo' -> 'MVSAnywhere-Zero-Shot Multi-View Stereo.pdf'
+    (the 'Short-Long title' style used in the library)."""
     t = (title or "").strip() or os.path.splitext(fallback)[0]
     t = re.sub(r"\s*:\s*", "-", t, count=1)
     t = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", t)          # unsafe on macOS/Windows
@@ -283,9 +262,7 @@ def find_duplicate(lib, title, doi):
 # Public flow
 # --------------------------------------------------------------------------
 def fetch(url, lib, progress=None, online=True, bytes_progress=None, abstract_hint=None):
-    """Download + identify + rank categories. Network errors in the online
-    metadata step are not fatal (the PDF's own metadata is used).
-    bytes_progress(got, total) is called while downloading (total 0 = unknown)."""
+    """Download + identify + rank categories."""
     say = progress or (lambda *_: None)
     say("Downloading…")
 
@@ -342,8 +319,7 @@ def fetch(url, lib, progress=None, online=True, bytes_progress=None, abstract_hi
 
 
 def commit(p, lib):
-    """Move the download to <root>/<category>/<filename> and index it.
-    Returns the new paper id."""
+    """Move the download to <root>/<category>/<filename> and index it."""
     category = safe_category(p.category)
     filename = make_filename(os.path.splitext(p.filename)[0], p.filename)
     folder = os.path.join(lib.root, category)

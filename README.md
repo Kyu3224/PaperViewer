@@ -13,6 +13,11 @@ never overwrites edits you've made by hand.
 
 ## What it does
 
+**Version 1.0.0** — see [CHANGELOG.md](CHANGELOG.md). The app opens on **Home**:
+continue reading where you left off, or jump to All Papers, Discover or Add
+from URL. The sidebar shows Categories / Tags / Authors as tabs.
+
+
 - **Scans** every category folder under the library root and finds all PDFs.
 - **Extracts metadata** per paper, best-effort and offline:
   - title — from the PDF's embedded title, else the largest-font text on page 1,
@@ -180,4 +185,9 @@ still opens the system viewer). Ask anything, or use Summarize /
 Contributions / Limitations / This page. Uses Claude Code if installed
 (sessions live in `~/Library/Application Support/PaperLibrary/claude-chat`),
 else the API key. Sent: the paper's extracted text and your questions.
-Chats are kept per paper until the app quits.
+On macOS the PDF is shown with PDFKit (needs `pyobjc-framework-Quartz`):
+Retina-sharp, pinch to zoom, trackpad panning. Select text for Copy / Explain /
+Ask…, or zoom into a figure and press "This view" to send it as an image; ⌘F
+searches the paper. Without PyObjC a built-in renderer is used instead. Conversations, scroll position
+and zoom are saved per paper; "Save to notes" keeps an answer in the paper's
+Notes.

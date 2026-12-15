@@ -1,18 +1,4 @@
-"""Resolve where the library root and database live.
-
-Two run modes:
-
-* From source (run.command / `python -m paperlib`): the library root is the
-  parent of the PaperLibrary folder (your Research/papers directory) and the
-  database sits in PaperLibrary/library.db — convenient and self-contained.
-
-* As a frozen .app: the bundle may live anywhere (e.g. /Applications, because a
-  code-signed app cannot stay inside an iCloud-synced folder), so the papers
-  folder is chosen on first launch and remembered. The database and that choice
-  live in ~/Library/Application Support/PaperLibrary, away from iCloud.
-
-Both can be overridden with the PAPERLIB_ROOT / PAPERLIB_DB environment vars.
-"""
+"""Resolve where the library root and database live."""
 
 import json
 import os

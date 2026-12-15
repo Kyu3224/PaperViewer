@@ -1,14 +1,9 @@
-"""SQLite storage for the paper library.
+"""SQLite storage for the paper library."""
 
-The database is non-destructive: it never touches the PDF files on disk. A paper
-row is identified by its path relative to the library root, so the same PDF keeps
-its metadata, tags, notes and relations even if the library is re-scanned.
-"""
-
+import json
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -86,11 +81,28 @@ CREATE TABLE IF NOT EXISTS paper_refs (
     PRIMARY KEY (paper_id, ref_id)
 );
 
+-- reader: where you were and the Claude conversation, per paper
+CREATE TABLE IF NOT EXISTS reader_state (
+    paper_id   INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    scroll     REAL,
+    zoom       REAL,
+    session_id TEXT,
+    turns      TEXT,       -- JSON [[question, answer], ...]
+    updated_at REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category);
 CREATE INDEX IF NOT EXISTS idx_pa_author       ON paper_authors(author_id);
 CREATE INDEX IF NOT EXISTS idx_pt_tag          ON paper_tags(tag_id);
 CREATE INDEX IF NOT EXISTS idx_paperrefs_ref   ON paper_refs(ref_id);
 """
+
+def _json_or(v, default):
+    try:
+        return json.loads(v) if v else default
+    except ValueError:
+        return default
+
 
 RELATION_KINDS = ["related", "extends", "cites", "cited-by", "compares", "supersedes"]
 
@@ -117,23 +129,15 @@ class Library:
                           ("citations_at", "REAL"),
                           ("ext_id", "TEXT"),
                           ("refs_fetched", "REAL"),
-                          # 1 once the user edits title/authors by hand: online
-                          # metadata refreshes then leave those fields alone.
-                          ("locked", "INTEGER DEFAULT 0")):
+                          # 1 once the user edits title/authors by hand: online metadata refreshes
+                          # then leave those fields alone.
+                          ("locked", "INTEGER DEFAULT 0"),
+                          ("favorite", "INTEGER DEFAULT 0")):
             if col not in have:
                 self.conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {decl}")
 
     def close(self):
         self.conn.close()
-
-    @contextmanager
-    def tx(self):
-        try:
-            yield self.conn
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
 
     # ---- meta ----------------------------------------------------------
     def set_meta(self, key, value):
@@ -142,6 +146,24 @@ class Library:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, str(value)),
         )
+
+    def get_reader_state(self, paper_id):
+        r = self.conn.execute("SELECT * FROM reader_state WHERE paper_id=?",
+                              (paper_id,)).fetchone()
+        if not r:
+            return {"scroll": 0.0, "zoom": 1.0, "session_id": None, "turns": []}
+        return {"scroll": r["scroll"] or 0.0, "zoom": r["zoom"] or 1.0,
+                "session_id": r["session_id"], "turns": _json_or(r["turns"], [])}
+
+    def set_reader_state(self, paper_id, scroll, zoom, session_id, turns):
+        self.conn.execute(
+            "INSERT INTO reader_state(paper_id, scroll, zoom, session_id, turns, updated_at)"
+            " VALUES (?,?,?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET scroll=excluded.scroll,"
+            " zoom=excluded.zoom, session_id=excluded.session_id, turns=excluded.turns,"
+            " updated_at=excluded.updated_at",
+            (paper_id, scroll, zoom, session_id, json.dumps(turns, ensure_ascii=False),
+             time.time()))
+        self.conn.commit()
 
     def get_meta(self, key, default=None):
         row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -161,12 +183,7 @@ class Library:
 
     # ---- paper upsert (used by scanner) -------------------------------
     def upsert_paper(self, relpath, filename, category, fields, authors=None):
-        """Insert or update a paper found on disk.
-
-        `fields` holds extracted metadata. On update we only fill columns that
-        the user has not already corrected by hand, so re-scanning never
-        clobbers manual edits.
-        """
+        """Insert or update a paper found on disk."""
         row = self.conn.execute(
             "SELECT * FROM papers WHERE relpath=?", (relpath,)
         ).fetchone()
@@ -292,8 +309,8 @@ class Library:
             self.conn.execute("UPDATE papers SET ext_id=? WHERE id=?", (ext_id, paper_id))
 
     def apply_online(self, paper_id, title=None, authors=None, src="online"):
-        """Replace heuristic title/authors with an online record's, unless the
-        user has corrected this paper by hand. Returns True if anything changed."""
+        """Replace heuristic title/authors with an online record's, unless the user has corrected
+        this paper by hand."""
         row = self.conn.execute("SELECT title, locked FROM papers WHERE id=?",
                                 (paper_id,)).fetchone()
         if not row or row["locked"]:
@@ -356,10 +373,6 @@ class Library:
             sql += " AND refs_fetched IS NULL"
         return [(r["id"], r["title"], r["filename"], r["year"], r["doi"])
                 for r in self.conn.execute(sql).fetchall()]
-
-    def prune_orphan_refs(self):
-        self.conn.execute(
-            "DELETE FROM refs WHERE id NOT IN (SELECT ref_id FROM paper_refs)")
 
     def library_oa_ids(self):
         """Bare OpenAlex ids of papers in the library (to flag in-library refs)."""
@@ -445,9 +458,11 @@ class Library:
         return [(r["category"], r["n"]) for r in rows]
 
     def list_papers(self, category=None, search=None, tag=None, author=None,
-                    include_missing=False):
+                    include_missing=False, favorite=False):
         sql = ["SELECT * FROM papers WHERE 1=1"]
         args = []
+        if favorite:
+            sql.append("AND favorite=1")
         if not include_missing:
             sql.append("AND missing=0")
         if category and category != "__ALL__":
@@ -471,6 +486,22 @@ class Library:
         sql.append("ORDER BY COALESCE(NULLIF(title,''), filename) COLLATE NOCASE")
         rows = self.conn.execute(" ".join(sql), args).fetchall()
         return [self._row_to_paper(r) for r in rows]
+
+    def delete_paper(self, paper_id):
+        """Remove a paper; its authors/tags links, relations, references and reader state go with
+        it (ON DELETE CASCADE)."""
+        self.conn.execute("DELETE FROM papers WHERE id=?", (paper_id,))
+        self.conn.execute("DELETE FROM authors WHERE id NOT IN "
+                          "(SELECT DISTINCT author_id FROM paper_authors)")
+        self.conn.commit()
+
+    def set_favorite(self, paper_id, on):
+        self.conn.execute("UPDATE papers SET favorite=? WHERE id=?", (1 if on else 0, paper_id))
+        self.conn.commit()
+
+    def favorite_count(self):
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM papers WHERE favorite=1 AND missing=0").fetchone()[0]
 
     def get_paper(self, paper_id):
         r = self.conn.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()

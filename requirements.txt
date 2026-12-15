@@ -3,3 +3,4 @@ certifi>=2024.0
 anthropic>=2.0    # optional: Claude category suggestions (Settings)
 # pyinstaller is only needed to build the standalone .app (see build_app.sh)
 pyinstaller>=6.0
+pyobjc-framework-Quartz; sys_platform == "darwin"   # native PDF view (PDFKit) in the reader

@@ -1,14 +1,4 @@
-"""Tkinter desktop UI for the paper library.
-
-Layout:
-  ┌───────────── toolbar (search · rescan · stats) ─────────────┐
-  │ categories │            paper table              │  detail  │
-  │   + tags   │  (title · authors · year · cat)     │  editor  │
-  └─────────────────────────────────────────────────────────────┘
-
-The UI is read/write for metadata, tags, notes and paper-to-paper relations,
-but never modifies the PDF files themselves.
-"""
+"""Tkinter desktop UI for the paper library."""
 
 import json
 import os
@@ -23,6 +13,9 @@ from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
 from .reader import ReaderView
+from .home import HomeView
+from .trash import move_to_trash
+from . import __version__
 from .theme import RoundButton, Sidebar
 from .db import RELATION_KINDS
 
@@ -30,15 +23,15 @@ ALL = "__ALL__"
 
 
 def _title_queries(p):
-    """Titles to search online: the stored one, then one from the file name
-    (hand-written names are a good fallback when PDF extraction went wrong)."""
+    """Titles to search online: the stored one, then one from the file name (hand-written names are
+    a good fallback when PDF extraction went wrong)."""
     from .metadata import filename_query
     return [t for t in (p["title"], filename_query(p["filename"])) if t]
 
 
 def _pdf_check(abspath):
-    """accept() for enrich.lookup: a candidate's authors must appear in the
-    PDF, so a similar title from a different paper never sticks."""
+    """accept() for enrich.lookup: a candidate's authors must appear in the PDF, so a similar title
+    from a different paper never sticks."""
     from .metadata import authors_on_page
     return lambda authors: authors_on_page(abspath, authors)
 
@@ -74,8 +67,8 @@ LOCAL_TEXT = {"local": "On this Mac", "cloud": "In iCloud only — downloads whe
 
 
 def prefetch(path):
-    """If iCloud has evicted this PDF ("Optimize Mac Storage"), start pulling
-    it down in the background now, so "Open PDF" is instant a moment later."""
+    """If iCloud has evicted this PDF ("Optimize Mac Storage"), start pulling it down in the
+    background now, so "Open PDF" is instant a moment later."""
     def work():
         try:
             if os.stat(path).st_flags & _SF_DATALESS:
@@ -96,6 +89,7 @@ class App(ttk.Frame):
         self.cat_filter = ALL
         self.tag_filter = None
         self.author_filter = None
+        self.fav_filter = False
         self._last_lib_side = "all"
 
         self._build_style()
@@ -104,6 +98,17 @@ class App(ttk.Frame):
         self.refresh_sidebar()
         self.reload_list()
         self.update_status()
+        self.open_home()
+
+    def open_home(self):
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
+        self.side.select("home")
+        if self._home_view is None:
+            self._home_view = HomeView(self._mid, self)
+        else:
+            self._home_view.refresh()
+        self._show_view("home")
 
     # ------------------------------------------------------------------
     def _build_style(self):
@@ -114,11 +119,9 @@ class App(ttk.Frame):
 
     def _build_header(self, parent):
         """Large title + count on the left, pill buttons on the right."""
-        P = self.P
         head = ttk.Frame(parent, padding=(24, 18, 18, 8))
         head.pack(side="top", fill="x")
-        # Buttons are packed first: when the window gets narrow (e.g. the
-        # detail panel is open) the title is clipped, never the buttons.
+        # Buttons are packed first so a narrow window clips the title, never the buttons.
         btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
         left = ttk.Frame(head); left.pack(side="left", fill="x", expand=True)
         self.view_title = tk.StringVar(value="All Papers")
@@ -130,8 +133,8 @@ class App(ttk.Frame):
         ttk.Label(sub, textvariable=self.status_var, style="Sub.TLabel").pack(
             side="left", padx=(14, 0))
 
-        # One text action, the rest compact icon pills with tooltips, so the
-        # row stays narrow enough to never be clipped.
+        # One text action, the rest compact icon pills with tooltips, so the row stays narrow
+        # enough to never be clipped.
         for text, cmd, kind, tip in (
                 ("＋ Add Paper", self.add_from_url, "accent", "Add a paper from a PDF link"),
                 ("✦", self.open_discover, "plain", "Discover new papers"),
@@ -168,27 +171,29 @@ class App(ttk.Frame):
         self._discover_view = None
         self._add_view = None
         self._reader_view = None
-        self._chats = {}                 # pid -> Claude chat kept while the app runs
+        self._home_view = None
         self._view = "library"
         self._add_return = "library"
         libview = ttk.Frame(mid); libview.pack(fill="both", expand=True)
         self._libview = libview
         self._build_header(libview)
         tbl = ttk.Frame(libview, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
-        cols = ("loc", "title", "authors", "year", "cites", "category")
+        cols = ("fav", "loc", "title", "authors", "year", "cites", "category")
         self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
-        # modest base widths (columns stretch): a wide table must not squeeze
-        # the detail panel to nothing in a small window
-        headings = {"loc": ("", 30), "title": ("TITLE", 260), "authors": ("AUTHORS", 150),
+        # modest base widths (columns stretch): a wide table must not squeeze the detail panel to
+        # nothing in a small window
+        headings = {"fav": ("★", 30), "loc": ("", 30), "title": ("TITLE", 260),
+                    "authors": ("AUTHORS", 150),
                     "year": ("YEAR", 52), "cites": ("CITES", 58),
                     "category": ("CATEGORY", 110)}
         self._sort_state = {}
         for c, (label, w) in headings.items():
             self.tree.heading(c, text=label,
-                              anchor="center" if c in ("year", "cites", "loc") else "w",
+                              anchor="center" if c in ("year", "cites", "loc", "fav") else "w",
                               command=lambda c=c: self._sort_by(c))
-            anchor = "center" if c in ("year", "cites", "loc") else "w"
-            self.tree.column(c, width=w, minwidth=26 if c == "loc" else 40, anchor=anchor,
+            anchor = "center" if c in ("year", "cites", "loc", "fav") else "w"
+            self.tree.column(c, width=w, minwidth=26 if c in ("loc", "fav") else 40,
+                             anchor=anchor,
                              stretch=(c in ("title", "authors")))
         vsb = ttk.Scrollbar(tbl, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscroll=vsb.set)
@@ -197,10 +202,15 @@ class App(ttk.Frame):
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select, add="+")
-        # own double-click detection: lenient timing, same row (Tk's needs a
-        # fast, motionless pair and missed slower trackpad double-clicks)
+        for seq in ("<Button-2>", "<Control-Button-1>"):       # right-click menu
+            self.tree.bind(seq, self._tree_menu)
+        for seq in ("<Command-BackSpace>", "<Delete>"):         # ⌘⌫ deletes
+            self.tree.bind(seq, self._tree_delete_key)
+        # own double-click detection: lenient timing, same row (Tk's needs a fast, motionless pair
+        # and missed slower trackpad double-clicks)
         self._last_row_press = (None, 0.0)
         self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._tree_release, add="+")
         outer.add(mid, weight=3)
 
         # --- right: detail (can be hidden with ⌘I / View menu) ---
@@ -221,12 +231,16 @@ class App(ttk.Frame):
             if not self.search_var.get() and self.focus_get() is not ent:
                 ent.configure(foreground=self.P["muted"])
                 self._hinting = True
+                self._hint_edit = True            # placeholder only: no reload
                 ent.delete(0, "end"); ent.insert(0, hint)
+                self._hint_edit = False
 
         def hide(_=None):
             if getattr(self, "_hinting", False):
                 self._hinting = False
+                self._hint_edit = True
                 ent.delete(0, "end")
+                self._hint_edit = False
                 ent.configure(foreground=self.P["text"])
 
         ent.bind("<FocusIn>", hide)
@@ -242,7 +256,6 @@ class App(ttk.Frame):
     def _build_detail(self, parent):
         wrap = ttk.Frame(parent, padding=(20, 22, 20, 14), style="Panel.TFrame")
         wrap.pack(fill="both", expand=True)
-        self._detail_wrap = wrap
         self._sections = {}
 
         # close button, always reachable whatever the window width
@@ -321,8 +334,15 @@ class App(ttk.Frame):
                     bg=self.P["panel"], tooltip="Open in Preview").pack(side="left", padx=(6, 0))
         RoundButton(act, "Save", command=self.save_current,
                     bg=self.P["panel"]).pack(side="left", padx=6)
+        RoundButton(act, "★", command=lambda: self.current_id and
+                    self.toggle_favorite(self.current_id), bg=self.P["panel"], padx=10,
+                    tooltip="Add to / remove from Favorites").pack(side="left", padx=(0, 6))
         RoundButton(act, "Finder", command=self.reveal_current,
                     bg=self.P["panel"]).pack(side="left")
+        RoundButton(act, "Delete", command=lambda: self.delete_paper(self.current_id),
+                    bg=self.P["panel"], padx=10,
+                    tooltip="Move the PDF to the Trash and remove it from the library"
+                    ).pack(side="right")
         self.src_var = tk.StringVar(value="")
         ttk.Label(wrap, textvariable=self.src_var, style="PanelMuted.TLabel",
                   font=theme.F["small"]).pack(side="bottom", anchor="w", pady=(8, 8))
@@ -346,8 +366,7 @@ class App(ttk.Frame):
         self.lib.conn.commit()
 
     def toggle_detail(self, *_):
-        """Turn the right-hand detail panel on/off (◨ button, ⌘I, View menu).
-        Selecting a paper never opens it by itself."""
+        """Turn the right-hand detail panel on/off (◨ button, ⌘I, View menu)."""
         show = not self._detail_shown.get() if _ else self._detail_shown.get()
         self._detail_shown.set(show)
         self.lib.set_meta("detail_shown", "1" if show else "0")
@@ -373,6 +392,17 @@ class App(ttk.Frame):
         if len(o.panes()) == 3:
             o.sashpos(1, max(total - min(360, int(total * 0.34)), 230 + 300))
 
+    def _set_claude_lang(self):
+        self.lib.set_meta("claude_lang", self._claude_lang.get())
+        self.lib.conn.commit()
+        rv = self._reader_view
+        if rv is not None and rv.session is not None and not rv.session.busy:
+            from . import claude_chat
+            rv.session.system = claude_chat.system_prompt(self._claude_lang.get())
+        self.status_var.set("Claude will answer in "
+                            + {"Korean": "Korean", "English": "English",
+                               "Auto": "the language of your question"}[self._claude_lang.get()])
+
     def _build_menu(self):
         top = self.winfo_toplevel()
         menubar = tk.Menu(top)
@@ -392,8 +422,24 @@ class App(ttk.Frame):
                                  variable=self._claude_on, command=self._toggle_claude)
         settings.add_command(label="Claude API key (only without Claude Code)…",
                              command=self.set_claude_key)
+        lang = tk.Menu(settings, tearoff=0)
+        self._claude_lang = tk.StringVar(value=self.lib.get_meta("claude_lang", "Korean")
+                                         or "Korean")
+        for value, label in (("Korean", "한국어"), ("English", "English"),
+                             ("Auto", "Same as my question")):
+            lang.add_radiobutton(label=label, value=value, variable=self._claude_lang,
+                                 command=self._set_claude_lang)
+        settings.add_cascade(label="Claude answers in", menu=lang)
         menubar.add_cascade(label="Settings", menu=settings)
         top.config(menu=menubar)
+        for seq in ("<Command-f>", "<Command-F>"):
+            top.bind(seq, self._cmd_find)
+        try:                                     # macOS app menu → About PaperLibrary
+            top.createcommand("tkAboutDialog", lambda: messagebox.showinfo(
+                "About PaperLibrary", f"PaperLibrary {__version__}\n\n"
+                "A local paper library with Discover and Claude.", parent=top))
+        except tk.TclError:
+            pass
         for seq in ("<Command-i>", "<Command-I>", "<Control-i>"):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
 
@@ -408,25 +454,33 @@ class App(ttk.Frame):
     # sidebar
     def refresh_sidebar(self):
         stats = self.lib.stats()
-        sections = [("Library", [("all", "♫", "All Papers", stats["papers"]),
+        tab = self.lib.get_meta("side_tab", "cat") or "cat"
+        sections = [("Library", [("home", "⌂", "Home", None),
+                                 ("all", "♫", "All Papers", stats["papers"]),
                                  ("discover", "✦", "Discover", None),
-                                 ("add", "＋", "Add from URL", None)]),
-                    ("Categories", [(f"cat::{n}", "≡", n.replace("_", " "), c)
-                                    for n, c in self.lib.categories()])]
-        tags = self.lib.all_tags()
-        if tags:
+                                 ("fav", "★", "Favorites", self.lib.favorite_count() or None)]),
+                    ("::tabs", [("cat", "Categories"), ("tag", "Tags"), ("auth", "Authors")],
+                     tab)]
+        if tab == "tag":
+            tags = self.lib.all_tags()
             sections.append(("Tags", [(f"tag::{n}", "#", n.replace("Lab: ", ""), c)
-                                      for n, c in tags]))
-        authors = self.lib.all_authors(order="count")[:150]
-        if authors:
+                                      for n, c in tags] or [("none", "", "No tags yet", None)]))
+        elif tab == "auth":
+            authors = self.lib.all_authors(order="count")[:400]
             sections.append(("Authors…", [(f"auth::{n}", "●", n, c) for n, c in authors]))
+        else:
+            sections.append(("Categories", [(f"cat::{n}", "≡", n.replace("_", " "), c)
+                                            for n, c in self.lib.categories()]))
         self.side.set_items(sections)
         if self.side.selected is None:
             self.side.select("all")
 
-    def _set_filter(self, cat=ALL, tag=None, author=None):
+    def _set_filter(self, cat=ALL, tag=None, author=None, fav=False):
         self.cat_filter, self.tag_filter, self.author_filter = cat, tag, author
-        if cat != ALL:
+        self.fav_filter = fav
+        if fav:
+            self.view_title.set("Favorites")
+        elif cat != ALL:
             self.view_title.set(cat.replace("_", " "))
         elif tag:
             self.view_title.set(tag.replace("Lab: ", ""))
@@ -436,6 +490,16 @@ class App(ttk.Frame):
             self.view_title.set("All Papers")
 
     def _on_sidebar_pick(self, sel):
+        if sel.startswith("tab::"):
+            self.lib.set_meta("side_tab", sel[5:])
+            self.lib.conn.commit()
+            self.refresh_sidebar()
+            return
+        if sel == "none":
+            return
+        if sel == "home":
+            self.open_home()
+            return
         if sel == "discover":
             self.open_discover()
             return
@@ -448,6 +512,8 @@ class App(ttk.Frame):
         self._show_library_view()
         if sel == "all":
             self._set_filter()
+        elif sel == "fav":
+            self._set_filter(fav=True)
         elif sel.startswith("cat::"):
             self._set_filter(cat=sel[5:])
         elif sel.startswith("tag::"):
@@ -465,11 +531,12 @@ class App(ttk.Frame):
                   else self.search_var.get().strip() or None)
         self.papers = self.lib.list_papers(
             category=self.cat_filter, search=search, tag=self.tag_filter,
-            author=self.author_filter)
+            author=self.author_filter, favorite=self.fav_filter)
         self._populate_tree()
         self.update_status()
-        if select_id:
-            self._select_in_tree(select_id)
+        keep = select_id or self.current_id      # keep the paper being looked at
+        if keep:
+            self._select_in_tree(keep)
         elif self.current_id is not None and not self.tree.exists(str(self.current_id)):
             self._clear_detail()              # selection left the view
 
@@ -487,7 +554,8 @@ class App(ttk.Frame):
             tags = ("odd" if i % 2 else "even",) + (("missing",) if p["missing"] else ())
             cites = p["citations"] if p["citations"] is not None else ""
             self.tree.insert("", "end", iid=str(p["id"]),
-                             values=(LOCAL_MARK[p["_loc"]], title, authors,
+                             values=("★" if p.get("favorite") else "☆",
+                                     LOCAL_MARK[p["_loc"]], title, authors,
                                      p["year"] or "", cites, p["category"]),
                              tags=tags)
 
@@ -496,6 +564,8 @@ class App(ttk.Frame):
         self._sort_state = {col: not reverse}
 
         def key(p):
+            if col == "fav":
+                return -(p.get("favorite") or 0)
             if col == "loc":
                 return p.get("_loc", "")
             if col == "title":
@@ -525,6 +595,10 @@ class App(ttk.Frame):
             self.tree.see(iid)
 
     def _on_search(self):
+        # showing/hiding the grey placeholder writes the variable too; that reloaded the table and
+        # dropped the selection, so clicks on papers seemed to be ignored now and then
+        if getattr(self, "_hint_edit", False):
+            return
         self.reload_list()
 
     # ------------------------------------------------------------------
@@ -532,16 +606,21 @@ class App(ttk.Frame):
     def _tree_press(self, e):
         row = self.tree.identify_row(e.y)
         region = self.tree.identify_region(e.x, e.y)
+        if row and region == "cell" and self.tree.identify_column(e.x) == "#1":
+            self.toggle_favorite(int(row))           # ★ column: toggle, don't open
+            self._last_row_press = (None, 0.0)
+            return "break"
         now = time.monotonic()
         last_row, last_t = self._last_row_press
-        theme.clicklog(f"paper press row={row} region={region} "
-                       f"sel={self.tree.selection()} dt={now - last_t:.2f}")
         if row and row == last_row and now - last_t < 0.7:
             self._last_row_press = (None, 0.0)
             if row not in self.tree.selection():
                 self.tree.selection_set(row)
             self.tree.focus(row)
-            self.after_idle(lambda: self._open_row(int(row)))
+            # open on release: swapping the view while the button is still down hides the pressed
+            # widget, the release is lost and Tk keeps thinking the button is held (later clicks go
+            # astray)
+            self._open_on_release = int(row)
             return
         self._last_row_press = (row, now)
         if row and row not in self.tree.selection():
@@ -549,14 +628,38 @@ class App(ttk.Frame):
             self.tree.selection_set(row)
             self.tree.focus(row)
 
+    def _tree_release(self, _e):
+        pid, self._open_on_release = getattr(self, "_open_on_release", None), None
+        if pid is not None:
+            self.after(10, lambda: self._open_row(pid))
+
+    def toggle_favorite(self, pid, on=None):
+        p = self.lib.get_paper(pid)
+        if not p:
+            return
+        on = (not p.get("favorite")) if on is None else on
+        self.lib.set_favorite(pid, on)
+        if self.tree.exists(str(pid)):
+            vals = list(self.tree.item(str(pid), "values"))
+            vals[0] = "★" if on else "☆"
+            self.tree.item(str(pid), values=vals)
+        for q in self.papers:
+            if q["id"] == pid:
+                q["favorite"] = 1 if on else 0
+        if self.fav_filter and not on and self._view == "library":
+            self.reload_list()
+        self.refresh_sidebar()
+        self.status_var.set(("★ Added to" if on else "Removed from") + " Favorites: "
+                            + (p["title"] or p["filename"])[:60])
+        return on
+
     def _open_row(self, pid):
         if self.current_id != pid:
             self.load_detail(pid)
         self.open_current_pdf()
 
     def _on_select(self, _evt):
-        # Coalesce rapid selection changes (arrow keys held down): only the
-        # last row is loaded, once the UI is idle.
+        # Coalesce rapid selection changes: load only the last row, once idle.
         if getattr(self, "_select_job", None):
             self.after_cancel(self._select_job)
         self._select_job = self.after(40, self._load_selected)
@@ -588,8 +691,8 @@ class App(ttk.Frame):
         self.src_var.set("")
 
     def _show_local(self, pid, path, tries=0):
-        """'On this Mac' / 'In iCloud only' in the detail panel and the ✓/☁
-        column; re-checked for a while since selecting starts a download."""
+        """'On this Mac' / 'In iCloud only' in the detail panel and the ✓/☁ column; re-checked for
+        a while since selecting starts a download."""
         if pid != self.current_id:
             return
         st = local_state(path)
@@ -721,7 +824,7 @@ class App(ttk.Frame):
             self._reader_view.destroy()
         else:
             self._reader_return = self._view if self._view != "reader" else "library"
-        self._reader_view = ReaderView(self._mid, self, p, self._chats)
+        self._reader_view = ReaderView(self._mid, self, p)
         self._show_view("reader")
 
     def close_reader(self):
@@ -730,12 +833,21 @@ class App(ttk.Frame):
         self._reader_view.destroy()
         self._reader_view = None
         back = getattr(self, "_reader_return", "library")
-        if back == "discover" and self._discover_view is not None:
+        if back == "home":
+            self.open_home()
+        elif back == "discover" and self._discover_view is not None:
             self._show_view("discover")
         elif back == "add" and self._add_view is not None:
             self._show_view("add")
         else:
             self._show_view("library")
+
+    def _cmd_find(self, _e=None):
+        if self._view == "reader" and self._reader_view is not None:
+            self._reader_view.focus_find()
+        elif self._view == "library":
+            self._search_entry.focus_set()
+        return "break"
 
     def open_current_external(self):
         if not self.current_id:
@@ -750,6 +862,74 @@ class App(ttk.Frame):
             open_path(p["abspath"])
         else:
             messagebox.showwarning("Not found", "The PDF file is missing on disk.")
+
+    def delete_paper(self, pid=None):
+        """Ask, move the PDF to the Trash (restorable), drop it from the library."""
+        pid = pid or self.current_id
+        p = self.lib.get_paper(pid) if pid else None
+        if not p:
+            return False
+        title = p["title"] or p["filename"]
+        if not messagebox.askyesno(
+                "Delete paper",
+                f"Delete “{title[:120]}”?\n\nThe PDF is moved to the Trash (Finder can put "
+                "it back) and the paper, its notes, Claude chats and links are removed "
+                "from the library.", icon="warning", default="no",
+                parent=self.winfo_toplevel()):
+            return False
+        if not move_to_trash(p["abspath"]):
+            messagebox.showerror("Delete paper", "Could not move the PDF to the Trash:\n"
+                                 + p["abspath"], parent=self.winfo_toplevel())
+            return False
+        if self._reader_view is not None and self._reader_view.pid == pid:
+            self.close_reader()
+        nxt = None
+        if self.tree.exists(str(pid)):
+            nxt = self.tree.next(str(pid)) or self.tree.prev(str(pid))
+            self.tree.delete(str(pid))
+        self.papers = [q for q in self.papers if q["id"] != pid]
+        self.lib.delete_paper(pid)
+        if self.current_id == pid:
+            self._clear_detail()
+            if nxt and self._view == "library":
+                self.tree.selection_set(nxt)
+                self.tree.focus(nxt)
+                self.tree.see(nxt)
+        self.refresh_sidebar()
+        self.update_status()
+        if self._view == "home" and self._home_view is not None:
+            self._home_view.refresh()
+        self.status_var.set(f"Moved to Trash: {title[:70]}")
+        return True
+
+    def _tree_menu(self, e):
+        row = self.tree.identify_row(e.y)
+        if not row:
+            return
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+            self.tree.focus(row)
+            self.load_detail(int(row))
+        pid = int(row)
+        fav = (self.lib.get_paper(pid) or {}).get("favorite")
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Read", command=lambda: self._open_row(pid))
+        m.add_command(label="Open in Preview", command=self.open_current_external)
+        m.add_command(label="Show in Finder", command=self.reveal_current)
+        m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
+                      command=lambda: self.toggle_favorite(pid))
+        m.add_separator()
+        m.add_command(label="Delete…", command=lambda: self.delete_paper(pid))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _tree_delete_key(self, _e=None):
+        sel = self.tree.selection()
+        if sel:
+            self.delete_paper(int(sel[0]))
+        return "break"
 
     def reveal_current(self):
         if not self.current_id:
@@ -771,12 +951,7 @@ class App(ttk.Frame):
                if getattr(self, "_cloud_count", 0) else ""))
 
     def rescan(self):
-        """Scan in a worker thread; marshal progress to Tk through a queue.
-
-        A fresh DB connection is opened inside the worker because SQLite
-        connections are bound to the thread that created them. The main
-        connection only reads the results after the worker commits.
-        """
+        """Scan in a worker thread; marshal progress to Tk through a queue."""
         if getattr(self, "_scanning", False):
             return
         self._scanning = True
@@ -865,7 +1040,8 @@ class App(ttk.Frame):
                                     accept=_pdf_check(p["abspath"]))
                 self.after(0, lambda: self._apply_one_citation(pid, res, None))
             except enrich.NetworkError as e:
-                self.after(0, lambda: self._apply_one_citation(pid, None, str(e)))
+                msg = str(e)
+                self.after(0, lambda: self._apply_one_citation(pid, None, msg))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1075,7 +1251,8 @@ class App(ttk.Frame):
             self._reader_view.destroy()
             self._reader_view = None
         views = {"library": self._libview, "discover": self._discover_view,
-                 "add": self._add_view, "reader": self._reader_view}
+                 "add": self._add_view, "reader": self._reader_view,
+                 "home": self._home_view}
         for n, v in views.items():
             if n != name and v is not None and v.winfo_manager():
                 v.pack_forget()
@@ -1191,11 +1368,7 @@ class App(ttk.Frame):
 
 
 class AddPaperView(ttk.Frame):
-    """Paste a PDF link -> download, identify, suggest a folder -> confirm.
-
-    Network + PDF work runs in a worker thread with its own DB connection;
-    the user confirms title / category / file name before anything is filed.
-    """
+    """Paste a PDF link -> download, identify, suggest a folder -> confirm."""
 
     def __init__(self, parent, app, url=None, title_hint=None, key=None, abstract_hint=None):
         super().__init__(parent)
@@ -1351,8 +1524,7 @@ class AddPaperView(ttk.Frame):
     VERIFIED = ("OpenAlex", "Semantic Scholar", "Crossref")
 
     def _start_claude(self, title, abstract, page_text=None):
-        """Ask Claude in a background thread. Returns a job dict; job['done']
-        is set when job['result'] or job['error'] is filled in."""
+        """Ask Claude in a background thread."""
         job = {"done": threading.Event(), "result": None, "error": None}
         app = self.app
 
@@ -1549,8 +1721,7 @@ class AddPaperView(ttk.Frame):
 
 
 class DiscoverView(ttk.Frame):
-    """Recent arXiv papers from followed people / groups, minus what you have.
-    Shown inside the main window in place of the paper list."""
+    """Recent arXiv papers from followed people / groups, minus what you have."""
 
     PERIODS = [("3 months", 3), ("6 months", 6), ("12 months", 12), ("24 months", 24)]
     SORTS = [("Newest", "newest"), ("Closest to my library", "relevant")]
@@ -1653,13 +1824,13 @@ class DiscoverView(ttk.Frame):
         vsb.pack(side="right", fill="y")
         self.wtree.bind("<<TreeviewSelect>>", self._on_work_soon, add="+")
         self.wtree.bind("<ButtonPress-1>", self._note_press, add="+")
+        self.wtree.bind("<ButtonRelease-1>", self._note_release, add="+")
         self.wtree.bind("<Double-1>", self._double)
-        # selected paper: title + authors, then its main figure (the abstract
-        # is only shown when no figure can be found)
+        # selected paper: title + authors, then its main figure (the abstract is only shown when no
+        # figure can be found)
         P = theme.P
         card = ttk.Frame(vpw, padding=(4, 10, 12, 12))
         vpw.add(card, weight=3)
-        self._vpw = vpw
         wb = ttk.Frame(card); wb.pack(side="bottom", fill="x", pady=(8, 0))
         self._new_btns = [RoundButton(wb, "＋ Add to library", command=self._add_to_library,
                                       kind="accent"),
@@ -2034,12 +2205,17 @@ class DiscoverView(ttk.Frame):
         self._cur_press_row = self.wtree.identify_row(e.y)
 
     def _double(self, e):
-        # open only when both clicks hit the same row: two quick clicks on
-        # different rows are two selections, not a double-click
-        # (the 2nd press goes to <Double-1> only, so _cur_press_row is the 1st)
+        # open only when both clicks hit the same row: two quick clicks on different rows are two
+        # selections, not a double-click (the 2nd press goes to <Double-1> only, so _cur_press_row
+        # is the 1st)
         row = self.wtree.identify_row(e.y)
         if row and row == getattr(self, "_cur_press_row", None):
-            self._open_page()
+            self._open_after_release = True          # see _tree_release
+
+    def _note_release(self, _e):
+        if getattr(self, "_open_after_release", False):
+            self._open_after_release = False
+            self.after(10, self._open_page)
 
     def _on_work_soon(self, _evt):
         # coalesce rapid clicks / arrow keys: update the card once when idle
@@ -2052,7 +2228,6 @@ class DiscoverView(ttk.Frame):
         r = self._current()
         if r:
             a = r["authors"] or ""
-            summ = " ".join((r.get("summary") or "").split())
             self._set_card(r["title"], a[:250] + ("…" if len(a) > 250 else ""))
             self._set_buttons(bool(r.get("owned")))
             self._show_figure(r)
@@ -2177,8 +2352,8 @@ class RelationDialog(tk.Toplevel):
 
 
 class ReferencesWindow(tk.Toplevel):
-    """Aggregated view of the works your papers cite, ranked by how many of
-    your papers cite each one. Build the index from OpenAlex on demand."""
+    """Aggregated view of the works your papers cite, ranked by how many of your papers cite each
+    one."""
 
     def __init__(self, app):
         super().__init__(app)
@@ -2426,8 +2601,7 @@ def main():
     win = tk.Tk()
     win.withdraw()
 
-    # The frozen .app may not know where the papers live yet (it can't assume its
-    # own location, since a signed app can't sit in an iCloud-synced folder).
+    # The frozen .app can't assume where the papers live: ask on first run.
     root_dir = config.library_root()
     if not root_dir or not os.path.isdir(root_dir):
         messagebox.showinfo(
