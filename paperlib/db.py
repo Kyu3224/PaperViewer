@@ -116,7 +116,10 @@ class Library:
                           ("citations_src", "TEXT"),
                           ("citations_at", "REAL"),
                           ("ext_id", "TEXT"),
-                          ("refs_fetched", "REAL")):
+                          ("refs_fetched", "REAL"),
+                          # 1 once the user edits title/authors by hand: online
+                          # metadata refreshes then leave those fields alone.
+                          ("locked", "INTEGER DEFAULT 0")):
             if col not in have:
                 self.conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {decl}")
 
@@ -288,6 +291,29 @@ class Library:
         if ext_id:
             self.conn.execute("UPDATE papers SET ext_id=? WHERE id=?", (ext_id, paper_id))
 
+    def apply_online(self, paper_id, title=None, authors=None, src="online"):
+        """Replace heuristic title/authors with an online record's, unless the
+        user has corrected this paper by hand. Returns True if anything changed."""
+        row = self.conn.execute("SELECT title, locked FROM papers WHERE id=?",
+                                (paper_id,)).fetchone()
+        if not row or row["locked"]:
+            return False
+        changed = False
+        if title and title != row["title"]:
+            self.conn.execute("UPDATE papers SET title=? WHERE id=?", (title, paper_id))
+            changed = True
+        if authors and authors != self.get_authors(paper_id):
+            self.set_authors(paper_id, authors)
+            changed = True
+        if title or authors:
+            self.conn.execute("UPDATE papers SET meta_source=? WHERE id=?",
+                              (src, paper_id))
+        return changed
+
+    def prune_orphan_authors(self):
+        self.conn.execute("DELETE FROM authors WHERE id NOT IN "
+                          "(SELECT author_id FROM paper_authors)")
+
     # ---- references (works our papers cite) ---------------------------
     def upsert_ref(self, ext_id, title=None, year=None, authors=None,
                    citations=None, doi=None):
@@ -458,8 +484,11 @@ class Library:
         return p
 
     def update_paper(self, paper_id, title=None, year=None, venue=None, doi=None,
-                     abstract=None, notes=None, rating=None, authors=None, tags=None):
+                     abstract=None, notes=None, rating=None, authors=None, tags=None,
+                     lock=False):
         sets, args = [], []
+        if lock:
+            sets.append("locked=1")
         for col, val in (("title", title), ("venue", venue), ("doi", doi),
                          ("abstract", abstract), ("notes", notes)):
             if val is not None:
@@ -476,6 +505,7 @@ class Library:
             self.conn.execute(f"UPDATE papers SET {', '.join(sets)} WHERE id=?", args)
         if authors is not None:
             self.set_authors(paper_id, authors)
+            self.prune_orphan_authors()
         if tags is not None:
             self.set_tags(paper_id, tags)
         self.conn.commit()

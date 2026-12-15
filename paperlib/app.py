@@ -25,6 +25,20 @@ from .db import RELATION_KINDS
 ALL = "__ALL__"
 
 
+def _title_queries(p):
+    """Titles to search online: the stored one, then one from the file name
+    (hand-written names are a good fallback when PDF extraction went wrong)."""
+    from .metadata import filename_query
+    return [t for t in (p["title"], filename_query(p["filename"])) if t]
+
+
+def _pdf_check(abspath):
+    """accept() for enrich.lookup: a candidate's authors must appear in the
+    PDF, so a similar title from a different paper never sticks."""
+    from .metadata import authors_on_page
+    return lambda authors: authors_on_page(abspath, authors)
+
+
 def open_path(path):
     """Open a file or folder with the OS default handler."""
     try:
@@ -336,9 +350,15 @@ class App(ttk.Frame):
             return
         authors = [a.strip() for a in self.d_authors.get().split(",") if a.strip()]
         tags = [t.strip() for t in self.d_tags.get().split(",") if t.strip()]
+        before = self.lib.get_paper(self.current_id)
+        title = self.d_title.get().strip()
+        # Hand-corrected title/authors are kept through online refreshes.
+        lock = bool(before) and (title != (before["title"] or "")
+                                 or authors != before["authors"])
         self.lib.update_paper(
             self.current_id,
-            title=self.d_title.get().strip(),
+            lock=lock,
+            title=title,
             year=year,
             venue=self.d_venue.get().strip(),
             doi=self.d_doi.get().strip(),
@@ -492,12 +512,13 @@ class App(ttk.Frame):
         if not p:
             return
         pid = self.current_id
-        title = p["title"] or p["filename"]
+        title = _title_queries(p)
         self.cite_var.set("Citations: fetching…")
 
         def worker():
             try:
-                res = enrich.lookup(title, p["year"], p["doi"], provider="openalex")
+                res = enrich.lookup(title, p["year"], p["doi"], provider="openalex",
+                                    accept=_pdf_check(p["abspath"]))
                 self.after(0, lambda: self._apply_one_citation(pid, res, None))
             except enrich.NetworkError as e:
                 self.after(0, lambda: self._apply_one_citation(pid, None, str(e)))
@@ -515,7 +536,10 @@ class App(ttk.Frame):
         self.lib.set_citations(pid, res["citations"], res["src"], time.time())
         self.lib.backfill(pid, year=res.get("year"), doi=res.get("doi"),
                           venue=res.get("venue"), ext_id=res.get("ext_id"))
+        self.lib.apply_online(pid, res.get("title"), res.get("authors"), src=res["src"])
+        self.lib.prune_orphan_authors()
         self.lib.conn.commit()
+        self.refresh_sidebar()
         if pid == self.current_id:
             self.load_detail(pid)
         self.reload_list(select_id=self.current_id)
@@ -531,8 +555,8 @@ class App(ttk.Frame):
             "No  — only papers without a count yet")
         allp = self.lib.list_papers()
         targets = allp if refetch_all else [p for p in allp if p["citations"] is None]
-        targets = [(p["id"], p["title"] or p["filename"], p["year"], p["doi"])
-                   for p in targets]
+        targets = [(p["id"], _title_queries(p), p["year"], p["doi"],
+                    os.path.join(self.lib.root, p["relpath"])) for p in targets]
         if not targets:
             messagebox.showinfo("Up to date", "Every paper already has a citation count.")
             return
@@ -559,11 +583,12 @@ class App(ttk.Frame):
             except Exception as e:
                 q.put(("neterror", str(e))); return
             matched = 0
-            for i, (pid, title, year, doi) in enumerate(targets, 1):
+            for i, (pid, title, year, doi, abspath) in enumerate(targets, 1):
                 if cancel.is_set():
                     break
                 try:
-                    res = enrich.lookup(title, year, doi, provider="openalex")
+                    res = enrich.lookup(title, year, doi, provider="openalex",
+                                        accept=_pdf_check(abspath))
                 except enrich.NetworkError as e:
                     wl.close()
                     q.put(("neterror", str(e)))
@@ -572,9 +597,13 @@ class App(ttk.Frame):
                     wl.set_citations(pid, res["citations"], res["src"], time.time())
                     wl.backfill(pid, year=res.get("year"), doi=res.get("doi"),
                                 venue=res.get("venue"), ext_id=res.get("ext_id"))
+                    wl.apply_online(pid, res.get("title"), res.get("authors"),
+                                    src=res["src"])
                     wl.conn.commit()
                     matched += 1
-                q.put(("progress", i, len(targets), title, matched))
+                q.put(("progress", i, len(targets), title[0], matched))
+            wl.prune_orphan_authors()
+            wl.conn.commit()
             wl.close()
             q.put(("done", matched, cancel.is_set()))
 
@@ -608,6 +637,7 @@ class App(ttk.Frame):
             win.grab_release(); win.destroy()
         except tk.TclError:
             pass
+        self.refresh_sidebar()
         self.reload_list(select_id=self.current_id)
         if self.current_id:
             self.load_detail(self.current_id)

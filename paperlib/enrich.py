@@ -15,6 +15,7 @@ rather than guess. Everything uses only the Python standard library.
 import json
 import re
 import ssl
+import time
 import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
@@ -47,7 +48,16 @@ def _similar(a, b):
     return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
 
 
-def _get(url):
+def _get(url, retries=3):
+    for attempt in range(retries + 1):
+        data, status = _get_once(url)
+        if status != 429 or attempt == retries:
+            return data, status
+        time.sleep(1.5 * (2 ** attempt))   # rate-limited: back off and retry
+    return data, status
+
+
+def _get_once(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                "Accept": "application/json"})
     try:
@@ -62,6 +72,101 @@ def _get(url):
         raise NetworkError(str(e))
 
 
+def _queries(title):
+    """`title` may be one string or several alternatives (e.g. the extracted
+    title plus one derived from the file name); try each, de-duplicated."""
+    if isinstance(title, (list, tuple)):
+        items = title
+    else:
+        items = [title]
+    seen, out = set(), []
+    for t in items:
+        t = (t or "").strip()
+        if len(t) >= 2 and _norm(t) not in seen:
+            seen.add(_norm(t))
+            out.append(t)
+    return out
+
+
+def _raw_authors(w):
+    if w.get("authorships") is not None:
+        return [a["author"]["display_name"] for a in w["authorships"]
+                if a.get("author") and a["author"].get("display_name")]
+    return [a["name"] for a in (w.get("authors") or []) if a.get("name")]
+
+
+def _pick(results, query, year, year_key, accept=None):
+    """Best verified hit for `query` among API results, or None.
+
+    `accept(authors)` is an extra caller check (e.g. "these authors appear in
+    the PDF"); rejected candidates are skipped so a lower-ranked hit can win."""
+    acronym = re.fullmatch(r"[A-Za-z0-9.\-π]{2,12}", query.strip())
+    if accept:
+        # An identical, reasonably long title is evidence enough on its own
+        # (papers whose author list sits at the end, e.g. "NVIDIA" on page 1).
+        results = [w for w in results
+                   if (len(query) >= 25 and _norm(w.get("title")) == _norm(query))
+                   or accept(_raw_authors(w))]
+    best, best_sim = None, 0.0
+    for w in results:
+        t = w.get("title") or ""
+        if acronym and re.match(re.escape(query.strip()) + r"\s*[:\-–—]", t, re.IGNORECASE):
+            return w        # "DisCoRL" -> "DisCoRL: Continual RL via ..."
+        sim = _similar(t, query)
+        if sim > best_sim:
+            best, best_sim = w, sim
+    if (not acronym and best
+            and _good_match(best.get("title"), best.get(year_key), query, year)):
+        return best
+    return None
+
+
+def _plausible(cand_title, title):
+    """Guard for DOI hits: a DOI scraped from page 1 may belong to a cited
+    paper, so the record's title must resemble at least one of our titles."""
+    qs = [q for q in _queries(title) if len(q.split()) >= 4]   # short names: no evidence
+    if not qs:
+        return True
+    cw = set(_norm(cand_title).split())
+    for q in qs:
+        if _similar(cand_title, q) >= 0.6:
+            return True
+        qw = {w for w in _norm(q).split() if len(w) > 3}
+        if qw and len(qw & cw) / len(qw) >= 0.5:
+            return True
+    return False
+
+
+def _search_safe(q):
+    # OpenAlex filter syntax treats , | : specially inside filter values.
+    return re.sub(r"[,|:]+", " ", q)
+
+
+def _clean_title(t):
+    if not t:
+        return t
+    t = re.sub(r"<[^>]+>", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    letters = [c for c in t if c.isalpha()]
+    if letters and sum(c.isupper() for c in letters) > len(letters) * 0.8:
+        t = _smart_title(t)
+    return t
+
+
+def _smart_title(t):
+    """'DENOISING DIFFUSION IMPLICIT MODELS' -> 'Denoising Diffusion Implicit Models'."""
+    small = {"a", "an", "the", "of", "for", "and", "in", "on", "with", "to", "via",
+             "by", "from", "is", "are", "at", "or", "as"}
+    words = t.lower().split(" ")
+    out = []
+    for i, w in enumerate(words):
+        if i and w in small:
+            out.append(w)
+        else:
+            out.append(w[:1].upper() + w[1:])
+    return " ".join(out)
+
+
 def _good_match(cand_title, cand_year, title, year):
     if _similar(cand_title, title) < TITLE_SIM_THRESHOLD:
         return False
@@ -73,10 +178,11 @@ def _good_match(cand_title, cand_year, title, year):
 # --------------------------------------------------------------------------
 # OpenAlex
 # --------------------------------------------------------------------------
-_OA_BASE_SELECT = "id,title,publication_year,cited_by_count,doi,primary_location"
+_OA_BASE_SELECT = ("id,title,publication_year,cited_by_count,doi,primary_location,"
+                   "authorships")
 
 
-def _openalex_find(title, year, doi, select=_OA_BASE_SELECT, email=None):
+def _openalex_find(title, year, doi, select=_OA_BASE_SELECT, email=None, accept=None):
     """Return the matched raw OpenAlex work (DOI-first, else verified title hit)."""
     mail = f"&mailto={urllib.parse.quote(email)}" if email else ""
     if doi:
@@ -85,26 +191,30 @@ def _openalex_find(title, year, doi, select=_OA_BASE_SELECT, email=None):
                f"{urllib.parse.quote(clean)}?select={select}"
                + (f"&mailto={urllib.parse.quote(email)}" if email else ""))
         data, status = _get(url)
-        if data:
+        if (data and _plausible(data.get("title"), title)
+                and (not accept or accept(_raw_authors(data)))):
             return data
-    q = urllib.parse.quote(title[:300])
-    url = (f"https://api.openalex.org/works?filter=title.search:{q}"
-           f"&per-page=5&select={select}{mail}")
-    data, status = _get(url)
-    if not data or not data.get("results"):
-        return None
-    best, best_sim = None, 0.0
-    for w in data["results"]:
-        sim = _similar(w.get("title", ""), title)
-        if sim > best_sim:
-            best, best_sim = w, sim
-    if best and _good_match(best.get("title"), best.get("publication_year"), title, year):
-        return best
+    for query in _queries(title):
+        q = urllib.parse.quote(_search_safe(query)[:300])
+        if not q:
+            continue
+        # title.search needs every word to match (strict); search= ranks by
+        # relevance and tolerates "Estimation" vs "Estimator" style drift.
+        for url in (f"https://api.openalex.org/works?filter=title.search:{q}"
+                    f"&per-page=5&select={select}{mail}",
+                    f"https://api.openalex.org/works?search={q}"
+                    f"&per-page=8&select={select}{mail}"):
+            data, status = _get(url)
+            if not data or not data.get("results"):
+                continue
+            best = _pick(data["results"], query, year, "publication_year", accept)
+            if best:
+                return best
     return None
 
 
-def _openalex(title, year, doi, email=None):
-    w = _openalex_find(title, year, doi, email=email)
+def _openalex(title, year, doi, email=None, accept=None):
+    w = _openalex_find(title, year, doi, email=email, accept=accept)
     return _openalex_pack(w) if w else None
 
 
@@ -115,7 +225,11 @@ def _openalex_pack(w):
     if src.get("display_name"):
         venue = src["display_name"]
     doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
+    authors = [a["author"]["display_name"] for a in (w.get("authorships") or [])
+               if a.get("author") and a["author"].get("display_name")]
     return {
+        "title": _clean_title(w.get("title")),
+        "authors": authors,
         "citations": w.get("cited_by_count"),
         "src": "OpenAlex",
         "year": w.get("publication_year"),
@@ -129,34 +243,34 @@ def _openalex_pack(w):
 # --------------------------------------------------------------------------
 # Semantic Scholar
 # --------------------------------------------------------------------------
-def _semantic_scholar(title, year, doi):
-    fields = "title,year,citationCount,venue,externalIds"
+def _semantic_scholar(title, year, doi, accept=None):
+    fields = "title,year,citationCount,venue,externalIds,authors"
     if doi:
         clean = doi.strip().replace("https://doi.org/", "")
         data, status = _get(
             f"https://api.semanticscholar.org/graph/v1/paper/DOI:"
             f"{urllib.parse.quote(clean)}?fields={fields}")
-        if data:
+        if (data and _plausible(data.get("title"), title)
+                and (not accept or accept(_raw_authors(data)))):
             return _s2_pack(data)
-    q = urllib.parse.quote(title[:300])
-    data, status = _get(
-        f"https://api.semanticscholar.org/graph/v1/paper/search?query={q}"
-        f"&fields={fields}&limit=5")
-    if not data or not data.get("data"):
-        return None
-    best, best_sim = None, 0.0
-    for w in data["data"]:
-        sim = _similar(w.get("title", ""), title)
-        if sim > best_sim:
-            best, best_sim = w, sim
-    if best and _good_match(best.get("title"), best.get("year"), title, year):
-        return _s2_pack(best)
+    for query in _queries(title):
+        q = urllib.parse.quote(query[:300])
+        data, status = _get(
+            f"https://api.semanticscholar.org/graph/v1/paper/search?query={q}"
+            f"&fields={fields}&limit=5")
+        if not data or not data.get("data"):
+            continue
+        best = _pick(data["data"], query, year, "year", accept)
+        if best:
+            return _s2_pack(best)
     return None
 
 
 def _s2_pack(w):
     ext = w.get("externalIds") or {}
     return {
+        "title": _clean_title(w.get("title")),
+        "authors": [a["name"] for a in (w.get("authors") or []) if a.get("name")],
         "citations": w.get("citationCount"),
         "src": "Semantic Scholar",
         "year": w.get("year"),
@@ -168,24 +282,25 @@ def _s2_pack(w):
 
 
 # --------------------------------------------------------------------------
-def lookup(title, year=None, doi=None, provider="openalex", email=None):
+def lookup(title, year=None, doi=None, provider="openalex", email=None, accept=None):
     """Return a result dict (see _*_pack) or None if no confident match.
+
+    `title` may be a string or a list of alternative titles to try in order.
 
     Raises NetworkError if the internet is unreachable. `provider` chooses the
     primary source; the other is tried as a fallback when the first finds
     nothing.
     """
-    title = (title or "").strip()
-    if not title and not doi:
+    if not _queries(title) and not doi:
         return None
     order = ([_openalex, _semantic_scholar] if provider == "openalex"
              else [_semantic_scholar, _openalex])
     for fn in order:
         try:
             if fn is _openalex:
-                res = _openalex(title, year, doi, email=email)
+                res = _openalex(title, year, doi, email=email, accept=accept)
             else:
-                res = _semantic_scholar(title, year, doi)
+                res = _semantic_scholar(title, year, doi, accept=accept)
         except NetworkError:
             raise
         if res and res.get("citations") is not None:
@@ -203,8 +318,7 @@ def fetch_references(title, year=None, doi=None, email=None):
     cleanly across papers. OpenAlex coverage is partial for some preprints, so
     an empty list is a valid (and common) outcome.
     """
-    title = (title or "").strip()
-    if not title and not doi:
+    if not _queries(title) and not doi:
         return None
     w = _openalex_find(title, year, doi,
                        select="id,title,referenced_works", email=email)
