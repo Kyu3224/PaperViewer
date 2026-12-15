@@ -30,7 +30,7 @@ except Exception:  # pragma: no cover
 
 USER_AGENT = "PaperLibrary/1.0 (local research manager)"
 TIMEOUT = 15
-TITLE_SIM_THRESHOLD = 0.82
+TITLE_SIM_THRESHOLD = 0.88  # 0.82 let same-author sequels through
 YEAR_TOLERANCE = 2
 
 

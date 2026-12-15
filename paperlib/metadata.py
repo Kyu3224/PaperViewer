@@ -440,7 +440,8 @@ def authors_on_page(path, authors, pages=1):
 
     Passes when the first author's surname is there, or at least two of the
     first five authors' surnames are. Group names ("... Team") are ignored.
-    Unreadable / image-only PDFs or no author data -> True (can't judge).
+    No author data or broken font encoding -> True (can't judge); a page with
+    almost no text -> False, so only an exact title match can be accepted.
     """
     names = [a for a in (authors or []) if a and not _NOT_A_NAME.search(a)][:5]
     if not names or fitz is None or not path or not os.path.exists(path):
@@ -450,7 +451,9 @@ def authors_on_page(path, authors, pages=1):
             r"(copyright notice|accepted for publication|personal use of this material)", hay):
         hay = _folded_pages(path, pages + 1, os.path.getmtime(path))   # cover sheet
     if hay is None or len(hay.strip()) < 200:
-        return True
+        # Title slide / image-only scan: nothing to check against, so only an
+        # exact title match (handled by the caller) may be trusted.
+        return False
     if _unreadable(path):
         return True          # broken font encoding: the text is not evidence
     found = [bool(sn) and f" {sn} " in hay for sn in map(_surname, names)]
