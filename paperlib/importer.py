@@ -161,37 +161,57 @@ def _tokens(text):
     return out + [f"{a}_{b}" for a, b in zip(out, out[1:])]
 
 
-def suggest_categories(lib, title, abstract=None, k=7, exclude_id=None):
-    """Rank existing categories for a paper. Returns [(category, score 0..1)]."""
-    rows = lib.conn.execute(
-        "SELECT id, category, title, abstract FROM papers WHERE missing=0").fetchall()
-    docs = [(r["category"], Counter(_tokens(f"{r['title']} {r['title']} {r['abstract'] or ''}")))
-            for r in rows if r["id"] != exclude_id]
-    if not docs:
-        return []
-    df = Counter()
-    for _, tf in docs:
-        df.update(tf.keys())
-    n = len(docs)
-    idf = {t: math.log((n + 1) / (c + 1)) + 1 for t, c in df.items()}
+class _Index:
+    """TF-IDF vectors of every filed paper (title weighted x2 + abstract)."""
 
-    def vec(tf):
-        v = {t: (1 + math.log(c)) * idf.get(t, math.log(n + 1) + 1) for t, c in tf.items()}
+    def __init__(self, lib, exclude_id=None):
+        rows = lib.conn.execute(
+            "SELECT id, category, title, abstract FROM papers WHERE missing=0").fetchall()
+        tfs = [(r["category"], Counter(_tokens(f"{r['title']} {r['title']} {r['abstract'] or ''}")))
+               for r in rows if r["id"] != exclude_id]
+        df = Counter()
+        for _, tf in tfs:
+            df.update(tf.keys())
+        self.n = len(tfs)
+        self.idf = {t: math.log((self.n + 1) / (c + 1)) + 1 for t, c in df.items()}
+        self.docs = [(cat, self.vec(tf)) for cat, tf in tfs]
+
+    def vec(self, tf):
+        default = math.log(self.n + 1) + 1
+        v = {t: (1 + math.log(c)) * self.idf.get(t, default) for t, c in tf.items()}
         norm = math.sqrt(sum(x * x for x in v.values())) or 1.0
         return {t: x / norm for t, x in v.items()}
 
-    q = vec(Counter(_tokens(f"{title} {title} {abstract or ''}")))
-    sims = []
-    for cat, tf in docs:
-        d = vec(tf)
-        s = sum(w * d.get(t, 0.0) for t, w in q.items())
-        sims.append((s, cat))
-    sims.sort(reverse=True)
+    def sims(self, title, abstract=None):
+        q = self.vec(Counter(_tokens(f"{title} {title} {abstract or ''}")))
+        out = [(sum(w * d.get(t, 0.0) for t, w in q.items()), cat) for cat, d in self.docs]
+        out.sort(reverse=True)
+        return out
+
+
+def suggest_categories(lib, title, abstract=None, k=7, exclude_id=None):
+    """Rank existing categories for a paper. Returns [(category, score 0..1)]."""
+    idx = _Index(lib, exclude_id)
+    if not idx.docs:
+        return []
     score = defaultdict(float)
-    for s, cat in sims[:k]:
+    for s, cat in idx.sims(title, abstract)[:k]:
         score[cat] += s
     total = sum(score.values()) or 1.0
     return sorted(((c, v / total) for c, v in score.items()), key=lambda x: -x[1])
+
+
+def library_similarity(lib, titles, k=5):
+    """How close each title is to what you already collect (mean of the top-k
+    cosine similarities), for ranking recommendations."""
+    idx = _Index(lib)
+    if not idx.docs:
+        return [0.0] * len(titles)
+    out = []
+    for t in titles:
+        top = [s for s, _ in idx.sims(t)[:k]]
+        out.append(sum(top) / len(top) if top else 0.0)
+    return out
 
 
 # --------------------------------------------------------------------------

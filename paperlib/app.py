@@ -20,7 +20,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-from . import db, scanner, config, enrich, importer
+from . import db, scanner, config, enrich, importer, discover
 from .db import RELATION_KINDS
 
 ALL = "__ALL__"
@@ -111,6 +111,8 @@ class App(ttk.Frame):
 
         ttk.Button(bar, text="＋ Add from URL",
                    command=self.add_from_url).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="✨ Discover",
+                   command=self.open_discover).pack(side="left", padx=(0, 6))
         ttk.Button(bar, text="↻ Rescan", command=self.rescan).pack(side="left")
         ttk.Button(bar, text="⬇ Update citations",
                    command=self.update_citations_all).pack(side="left", padx=(6, 0))
@@ -267,6 +269,9 @@ class App(ttk.Frame):
             view.add_checkbutton(label=label, variable=self._section_vars[key],
                                  command=self._toggle_section)
         menubar.add_cascade(label="View", menu=view)
+        settings = tk.Menu(menubar, tearoff=0)
+        settings.add_command(label="OpenAlex API key…", command=self.set_openalex_key)
+        menubar.add_cascade(label="Settings", menu=settings)
         top.config(menu=menubar)
         for seq in ("<Command-i>", "<Control-i>"):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
@@ -764,8 +769,32 @@ class App(ttk.Frame):
             return
         self._refs_win = ReferencesWindow(self)
 
-    def add_from_url(self):
-        AddFromURLDialog(self)
+    def add_from_url(self, url=None):
+        AddFromURLDialog(self, url=url)
+
+    def open_discover(self):
+        win = getattr(self, "_discover_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        self._discover_win = DiscoverWindow(self)
+
+    def set_openalex_key(self):
+        cfg = config.load_config()
+        key = simpledialog.askstring(
+            "OpenAlex API key",
+            "Optional. Without a key, OpenAlex requests share a small free daily\n"
+            "budget per network (you may see 'daily limit reached').\n"
+            "Get a free personal key at openalex.org/settings/api and paste it here.\n"
+            "Leave empty to remove.",
+            initialvalue=cfg.get("openalex_api_key", ""), parent=self)
+        if key is None:
+            return
+        cfg["openalex_api_key"] = key.strip()
+        if not cfg["openalex_api_key"]:
+            cfg.pop("openalex_api_key")
+        config.save_config(cfg)
+        self.status_var.set("OpenAlex key saved." if key.strip() else "OpenAlex key removed.")
 
     def goto_paper(self, pid):
         """Bring a paper into view in the main window (used from other windows)."""
@@ -786,10 +815,11 @@ class AddFromURLDialog(tk.Toplevel):
     the user confirms title / category / file name before anything is filed.
     """
 
-    def __init__(self, app):
+    def __init__(self, app, url=None):
         super().__init__(app)
         self.app = app
         self.pending = None
+        self._prefill = url
         self.title("Add paper from URL")
         self.geometry("640x420")
         self.transient(app.winfo_toplevel())
@@ -799,7 +829,7 @@ class AddFromURLDialog(tk.Toplevel):
         frm.pack(fill="both", expand=True)
         ttk.Label(frm, text="PDF link (direct .pdf, arXiv abs/pdf, OpenReview forum):"
                   ).grid(row=0, column=0, columnspan=3, sticky="w")
-        self.url_var = tk.StringVar(value=self._clipboard_url())
+        self.url_var = tk.StringVar(value=self._prefill or self._clipboard_url())
         url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
         url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
         url_ent.bind("<Return>", lambda e: self._fetch())
@@ -844,6 +874,8 @@ class AddFromURLDialog(tk.Toplevel):
         url_ent.focus_set()
         if self.url_var.get():
             url_ent.select_range(0, "end")
+        if self._prefill:
+            self.after(50, self._fetch)
 
     def _clipboard_url(self):
         try:
@@ -964,6 +996,233 @@ class AddFromURLDialog(tk.Toplevel):
             importer.discard(self.pending)
             self.pending = None
         self.destroy()
+
+
+class DiscoverWindow(tk.Toplevel):
+    """Recent arXiv papers from followed people / groups, minus what you have."""
+
+    PERIODS = [("3 months", 3), ("6 months", 6), ("12 months", 12), ("24 months", 24)]
+    SORTS = [("Newest", "newest"), ("Closest to my library", "relevant")]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.lib = app.lib
+        discover.init(self.lib)
+        self.title("Discover — recent work from people you follow")
+        self.geometry("1100x620")
+        self.rows = []
+
+        top = ttk.Frame(self, padding=(8, 6)); top.pack(fill="x")
+        ttk.Label(top, text="Since").pack(side="left")
+        self.period = tk.StringVar(value=self.lib.get_meta("discover_period", "6 months"))
+        ttk.Combobox(top, textvariable=self.period, state="readonly", width=10,
+                     values=[p for p, _ in self.PERIODS]).pack(side="left", padx=(4, 12))
+        ttk.Label(top, text="Sort").pack(side="left")
+        self.sort = tk.StringVar(value="Newest")
+        sb = ttk.Combobox(top, textvariable=self.sort, state="readonly", width=20,
+                          values=[s for s, _ in self.SORTS])
+        sb.pack(side="left", padx=(4, 12))
+        sb.bind("<<ComboboxSelected>>", lambda e: self.reload())
+        ttk.Button(top, text="↻ Refresh from arXiv", command=self.refresh).pack(side="left")
+        self.status = tk.StringVar()
+        ttk.Label(top, textvariable=self.status, style="Detail.TLabel").pack(side="left", padx=10)
+
+        pw = ttk.Panedwindow(self, orient="horizontal"); pw.pack(fill="both", expand=True)
+        # left: follows
+        left = ttk.Frame(pw, width=260)
+        self.ftree = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.ftree.pack(fill="both", expand=True, padx=4, pady=4)
+        self.ftree.bind("<<TreeviewSelect>>", lambda e: self.reload())
+        self.ftree.bind("<Double-1>", self._toggle_follow)
+        fb = ttk.Frame(left); fb.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Button(fb, text="+ Follow…", command=self._add_follow).pack(side="left")
+        ttk.Button(fb, text="Remove", command=self._remove_follow).pack(side="left", padx=4)
+        ttk.Label(left, text="Double-click: follow / pause.  ✓ followed  ○ paused  + suggested",
+                  style="Detail.TLabel", wraplength=240).pack(fill="x", padx=4, pady=(0, 6))
+        pw.add(left, weight=0)
+        # right: works
+        right = ttk.Frame(pw)
+        cols = ("title", "who", "date", "cat")
+        self.wtree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
+        for c, (label, w) in {"title": ("Title", 470), "who": ("Followed author(s)", 190),
+                              "date": ("Date", 90), "cat": ("arXiv", 70)}.items():
+            self.wtree.heading(c, text=label)
+            self.wtree.column(c, width=w, anchor="center" if c in ("date", "cat") else "w",
+                              stretch=(c == "title"))
+        vsb = ttk.Scrollbar(right, orient="vertical", command=self.wtree.yview)
+        self.wtree.configure(yscroll=vsb.set)
+        self.wtree.pack(side="top", fill="both", expand=True)
+        self.wtree.bind("<<TreeviewSelect>>", self._on_work)
+        self.wtree.bind("<Double-1>", lambda e: self._open_page())
+        self.detail = ttk.Label(right, text="", style="Detail.TLabel", wraplength=780,
+                                justify="left")
+        self.detail.pack(fill="x", padx=6, pady=4)
+        wb = ttk.Frame(right); wb.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(wb, text="＋ Add to library", command=self._add_to_library).pack(side="left")
+        ttk.Button(wb, text="🌐 Open page", command=self._open_page).pack(side="left", padx=6)
+        pw.add(right, weight=1)
+
+        self.populate_follows()
+        self.reload()
+        if self.lib.get_meta("discover_refreshed") is None:
+            self.after(200, self.refresh)        # first open: fetch automatically
+        else:
+            ago = (time.time() - float(self.lib.get_meta("discover_refreshed"))) / 3600
+            self.status.set(f"Cached results from {ago:.0f} h ago — Refresh to update.")
+
+    # ---- follows panel ----
+    def populate_follows(self):
+        sel = self.ftree.selection()
+        self.ftree.delete(*self.ftree.get_children())
+        self.ftree.insert("", "end", iid="all", text="Everyone you follow", open=True)
+        groups = {}
+        for f in discover.follows(self.lib):
+            g = groups.get(f["grp"])
+            if g is None:
+                g = groups[f["grp"]] = self.ftree.insert("", "end", iid=f"g::{f['grp']}",
+                                                         text=f["grp"], open=True)
+            mark = "✓" if f["enabled"] else "○"
+            self.ftree.insert(g, "end", iid=f"f::{f['id']}", text=f"{mark} {f['name']}")
+        sugg = discover.library_author_suggestions(self.lib)
+        if sugg:
+            g = self.ftree.insert("", "end", iid="sugg", text="Suggested from your library",
+                                  open=False)
+            for name, n in sugg:
+                self.ftree.insert(g, "end", iid=f"s::{name}", text=f"+ {name} ({n} papers)")
+        if sel and self.ftree.exists(sel[0]):
+            self.ftree.selection_set(sel[0])
+
+    def _selected_follow_ids(self):
+        sel = self.ftree.selection()
+        if not sel or sel[0] in ("all", "sugg") or sel[0].startswith("s::"):
+            return None
+        iid = sel[0]
+        if iid.startswith("f::"):
+            return [int(iid[3:])]
+        if iid.startswith("g::"):
+            return [int(c[3:]) for c in self.ftree.get_children(iid)]
+        return None
+
+    def _toggle_follow(self, _evt):
+        sel = self.ftree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid.startswith("s::"):
+            discover.add_follow(self.lib, iid[3:], discover.LIBRARY_GROUP)
+            self.status.set(f"Following {iid[3:]} — Refresh to fetch their papers.")
+        elif iid.startswith("f::"):
+            fid = int(iid[3:])
+            f = next(x for x in discover.follows(self.lib) if x["id"] == fid)
+            discover.set_enabled(self.lib, fid, not f["enabled"])
+        self.populate_follows()
+        self.reload()
+
+    def _add_follow(self):
+        name = simpledialog.askstring("Follow someone",
+                                      "Researcher name (as on their papers):", parent=self)
+        if not name or not name.strip():
+            return
+        grp = simpledialog.askstring("Group", "Group label (e.g. a lab name):",
+                                     initialvalue="Custom", parent=self) or "Custom"
+        discover.add_follow(self.lib, name, grp)
+        self.populate_follows()
+        self.status.set(f"Following {name.strip()} — Refresh to fetch their papers.")
+
+    def _remove_follow(self):
+        ids = self._selected_follow_ids()
+        sel = self.ftree.selection()
+        if not ids or not sel or not sel[0].startswith("f::"):
+            messagebox.showinfo("Remove", "Select a person first.", parent=self)
+            return
+        discover.remove_follow(self.lib, ids[0])
+        self.populate_follows()
+        self.reload()
+
+    # ---- works ----
+    def reload(self):
+        key = dict(self.SORTS).get(self.sort.get(), "newest")
+        self.rows = discover.recommendations(self.lib, self._selected_follow_ids(), key)
+        names = {f["id"]: f["name"] for f in discover.follows(self.lib)}
+        self.wtree.delete(*self.wtree.get_children())
+        for i, r in enumerate(self.rows[:1000]):
+            who = ", ".join(names[x] for x in r["followed"] if x in names)
+            self.wtree.insert("", "end", iid=str(i), values=(
+                r["title"], who, r["pub_date"] or "", r["category"] or ""))
+        if self.rows or self.lib.get_meta("discover_refreshed"):
+            self.title(f"Discover — {len(self.rows)} papers not in your library")
+
+    def _current(self):
+        sel = self.wtree.selection()
+        return self.rows[int(sel[0])] if sel else None
+
+    def _on_work(self, _evt):
+        r = self._current()
+        if r:
+            a = r["authors"] or ""
+            summ = r.get("summary") or ""
+            self.detail.config(text=(a[:250] + ("…" if len(a) > 250 else "")) + "\n\n" +
+                               summ[:600] + ("…" if len(summ) > 600 else ""))
+
+    def _open_page(self):
+        r = self._current()
+        if r:
+            import webbrowser
+            webbrowser.open(r["abs_url"] or r["pdf_url"])
+
+    def _add_to_library(self):
+        r = self._current()
+        if not r:
+            return
+        self.app.add_from_url(r["pdf_url"] or r["abs_url"])
+
+    def refresh(self):
+        if getattr(self, "_busy", False):
+            return
+        self._busy = True
+        months = dict(self.PERIODS).get(self.period.get(), 6)
+        self.lib.set_meta("discover_period", self.period.get())
+        self.lib.conn.commit()
+        q = queue.Queue()
+        app = self.app
+
+        def worker():
+            try:
+                wl = db.Library(app.lib.db_path, app.lib.root)
+                try:
+                    discover.init(wl)
+                    n = discover.refresh(wl, months, progress=lambda m: q.put(("msg", m)))
+                finally:
+                    wl.close()
+                q.put(("ok", n))
+            except discover.DiscoverError as e:
+                q.put(("err", str(e)))
+            except Exception as e:
+                q.put(("err", f"{type(e).__name__}: {e}"))
+
+        def poll():
+            try:
+                while True:
+                    kind, val = q.get_nowait()
+                    if kind == "msg":
+                        self.status.set(val)
+                    else:
+                        self._busy = False
+                        if kind == "ok":
+                            self.status.set(f"Updated from arXiv: {val} recent papers.")
+                        else:
+                            self.status.set("⚠ " + val)
+                        self.populate_follows()
+                        self.reload()
+                        return
+            except queue.Empty:
+                pass
+            if self.winfo_exists():
+                self.after(150, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, poll)
 
 
 class RelationDialog(tk.Toplevel):

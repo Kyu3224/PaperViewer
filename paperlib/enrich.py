@@ -13,6 +13,7 @@ rather than guess. Everything uses only the Python standard library.
 """
 
 import json
+import os
 import re
 import ssl
 import time
@@ -57,7 +58,28 @@ def _get(url, retries=3):
     return data, status
 
 
+def openalex_key():
+    """Optional personal OpenAlex API key (free at openalex.org/settings/api).
+    Without one, requests share a small daily budget per IP address."""
+    key = os.environ.get("PAPERLIB_OPENALEX_KEY")
+    if key:
+        return key.strip()
+    try:
+        from . import config
+        return (config.load_config().get("openalex_api_key") or "").strip() or None
+    except Exception:
+        return None
+
+
+def _with_key(url):
+    key = openalex_key()
+    if key and "api.openalex.org" in url and "api_key=" not in url:
+        url += ("&" if "?" in url else "?") + "api_key=" + urllib.parse.quote(key)
+    return url
+
+
 def _get_once(url):
+    url = _with_key(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                "Accept": "application/json"})
     try:

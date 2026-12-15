@@ -52,6 +52,16 @@ never overwrites edits you've made by hand.
   the most similar papers are offered as one-click choices. You confirm the
   title, folder (or type a new one) and file name before it is saved; possible
   duplicates are flagged.
+- **✨ Discover** — recent papers from researchers and groups you follow
+  (ETH RSL, KAIST, MIT, Berkeley, Stanford, CMU, NVIDIA GEAR, … seeded on first
+  use; add or pause anyone, or follow the authors you read most from
+  "Suggested from your library"). Uses the free arXiv API (no key, no quota),
+  limited to robotics/ML categories, newest first or "closest to my library";
+  papers you already have are hidden, and "＋ Add to library" files one in a
+  click via the URL importer.
+- **Settings → OpenAlex API key** (optional) — OpenAlex now gives key-less
+  clients only a small shared daily budget; a free personal key avoids
+  "daily limit" errors when updating citations.
 - **Show/hide the detail panel** with ◨ Details or ⌘I; the **View** menu also
   turns individual fields (Title, Authors, DOI, Notes, …) on or off. The choice
   is remembered.
