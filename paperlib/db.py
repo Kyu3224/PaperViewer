@@ -1,0 +1,491 @@
+"""SQLite storage for the paper library.
+
+The database is non-destructive: it never touches the PDF files on disk. A paper
+row is identified by its path relative to the library root, so the same PDF keeps
+its metadata, tags, notes and relations even if the library is re-scanned.
+"""
+
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS papers (
+    id          INTEGER PRIMARY KEY,
+    relpath     TEXT UNIQUE NOT NULL,   -- path relative to library root (identity)
+    filename    TEXT NOT NULL,
+    category    TEXT NOT NULL,          -- top-level folder name
+    title       TEXT,
+    year        INTEGER,
+    venue       TEXT,
+    doi         TEXT,
+    abstract    TEXT,
+    notes       TEXT DEFAULT '',
+    rating      INTEGER DEFAULT 0,      -- 0..5 star rating
+    meta_source TEXT,                   -- how title/authors were obtained
+    file_mtime  REAL,
+    file_size   INTEGER,
+    added_at    REAL,
+    missing     INTEGER DEFAULT 0       -- 1 if the file is no longer on disk
+);
+
+CREATE TABLE IF NOT EXISTS authors (
+    id   INTEGER PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_authors (
+    paper_id  INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES authors(id) ON DELETE CASCADE,
+    ord       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (paper_id, author_id)
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id   INTEGER PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_tags (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (paper_id, tag_id)
+);
+
+-- Directed relationship between two papers (e.g. A "extends"/"cites" B).
+CREATE TABLE IF NOT EXISTS relations (
+    id     INTEGER PRIMARY KEY,
+    src_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    dst_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    kind   TEXT NOT NULL DEFAULT 'related',
+    UNIQUE (src_id, dst_id, kind)
+);
+
+-- External works that library papers cite, plus which paper cites which.
+-- `ext_id` is a bare OpenAlex id (e.g. W2741809807) so identical references
+-- across different papers collapse to one row and can be counted.
+CREATE TABLE IF NOT EXISTS refs (
+    id        INTEGER PRIMARY KEY,
+    ext_id    TEXT UNIQUE NOT NULL,
+    title     TEXT,
+    year      INTEGER,
+    authors   TEXT,
+    citations INTEGER,
+    doi       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS paper_refs (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    ref_id   INTEGER NOT NULL REFERENCES refs(id) ON DELETE CASCADE,
+    PRIMARY KEY (paper_id, ref_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category);
+CREATE INDEX IF NOT EXISTS idx_pa_author       ON paper_authors(author_id);
+CREATE INDEX IF NOT EXISTS idx_pt_tag          ON paper_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_paperrefs_ref   ON paper_refs(ref_id);
+"""
+
+RELATION_KINDS = ["related", "extends", "cites", "cited-by", "compares", "supersedes"]
+
+
+class Library:
+    """Thin data-access wrapper around the SQLite database."""
+
+    def __init__(self, db_path, root):
+        self.db_path = db_path
+        self.root = os.path.abspath(root)
+        self.conn = sqlite3.connect(db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.set_meta("root", self.root)
+        self.conn.commit()
+
+    def _migrate(self):
+        """Add columns introduced after the first release (citation support)."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(papers)")}
+        for col, decl in (("citations", "INTEGER"),
+                          ("citations_src", "TEXT"),
+                          ("citations_at", "REAL"),
+                          ("ext_id", "TEXT"),
+                          ("refs_fetched", "REAL")):
+            if col not in have:
+                self.conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {decl}")
+
+    def close(self):
+        self.conn.close()
+
+    @contextmanager
+    def tx(self):
+        try:
+            yield self.conn
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    # ---- meta ----------------------------------------------------------
+    def set_meta(self, key, value):
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+
+    def get_meta(self, key, default=None):
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    # ---- authors / tags name<->id -------------------------------------
+    def _name_to_id(self, table, name):
+        name = name.strip()
+        if not name:
+            return None
+        cur = self.conn.execute(f"SELECT id FROM {table} WHERE name=?", (name,))
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+        cur = self.conn.execute(f"INSERT INTO {table}(name) VALUES(?)", (name,))
+        return cur.lastrowid
+
+    # ---- paper upsert (used by scanner) -------------------------------
+    def upsert_paper(self, relpath, filename, category, fields, authors=None):
+        """Insert or update a paper found on disk.
+
+        `fields` holds extracted metadata. On update we only fill columns that
+        the user has not already corrected by hand, so re-scanning never
+        clobbers manual edits.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM papers WHERE relpath=?", (relpath,)
+        ).fetchone()
+        now = time.time()
+        if row is None:
+            cur = self.conn.execute(
+                """INSERT INTO papers
+                   (relpath, filename, category, title, year, venue, doi, abstract,
+                    meta_source, file_mtime, file_size, added_at, missing)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+                (
+                    relpath, filename, category,
+                    fields.get("title"), fields.get("year"), fields.get("venue"),
+                    fields.get("doi"), fields.get("abstract"),
+                    fields.get("meta_source"), fields.get("file_mtime"),
+                    fields.get("file_size"), now,
+                ),
+            )
+            paper_id = cur.lastrowid
+            if authors:
+                self.set_authors(paper_id, authors)
+            return paper_id, True
+
+        paper_id = row["id"]
+        # Refresh on-disk facts; keep user-visible metadata as-is once present.
+        self.conn.execute(
+            """UPDATE papers SET filename=?, category=?, file_mtime=?, file_size=?,
+                                 missing=0 WHERE id=?""",
+            (filename, category, fields.get("file_mtime"), fields.get("file_size"),
+             paper_id),
+        )
+        # Backfill metadata only if currently empty.
+        if not row["title"] and fields.get("title"):
+            self.conn.execute("UPDATE papers SET title=?, meta_source=? WHERE id=?",
+                              (fields.get("title"), fields.get("meta_source"), paper_id))
+        for col in ("year", "venue", "doi", "abstract"):
+            if not row[col] and fields.get(col):
+                self.conn.execute(f"UPDATE papers SET {col}=? WHERE id=?",
+                                  (fields.get(col), paper_id))
+        if authors and not self.get_authors(paper_id):
+            self.set_authors(paper_id, authors)
+        return paper_id, False
+
+    def mark_missing(self, present_relpaths):
+        """Flag papers whose files were not seen in the latest scan."""
+        rows = self.conn.execute("SELECT id, relpath FROM papers").fetchall()
+        present = set(present_relpaths)
+        missing = 0
+        for r in rows:
+            flag = 0 if r["relpath"] in present else 1
+            self.conn.execute("UPDATE papers SET missing=? WHERE id=?", (flag, r["id"]))
+            missing += flag
+        return missing
+
+    # ---- authors ------------------------------------------------------
+    def set_authors(self, paper_id, names):
+        self.conn.execute("DELETE FROM paper_authors WHERE paper_id=?", (paper_id,))
+        for i, name in enumerate(names):
+            aid = self._name_to_id("authors", name)
+            if aid is not None:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO paper_authors(paper_id, author_id, ord) "
+                    "VALUES(?,?,?)", (paper_id, aid, i),
+                )
+
+    def get_authors(self, paper_id):
+        rows = self.conn.execute(
+            """SELECT a.name FROM authors a JOIN paper_authors pa ON pa.author_id=a.id
+               WHERE pa.paper_id=? ORDER BY pa.ord""", (paper_id,)).fetchall()
+        return [r["name"] for r in rows]
+
+    # ---- tags ---------------------------------------------------------
+    def set_tags(self, paper_id, names):
+        self.conn.execute("DELETE FROM paper_tags WHERE paper_id=?", (paper_id,))
+        for name in names:
+            tid = self._name_to_id("tags", name)
+            if tid is not None:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO paper_tags(paper_id, tag_id) VALUES(?,?)",
+                    (paper_id, tid))
+
+    def get_tags(self, paper_id):
+        rows = self.conn.execute(
+            """SELECT t.name FROM tags t JOIN paper_tags pt ON pt.tag_id=t.id
+               WHERE pt.paper_id=? ORDER BY t.name""", (paper_id,)).fetchall()
+        return [r["name"] for r in rows]
+
+    def all_tags(self):
+        rows = self.conn.execute(
+            """SELECT t.name, COUNT(pt.paper_id) n FROM tags t
+               LEFT JOIN paper_tags pt ON pt.tag_id=t.id
+               GROUP BY t.id ORDER BY t.name""").fetchall()
+        return [(r["name"], r["n"]) for r in rows]
+
+    def all_authors(self, order="count"):
+        """Authors with their (non-missing) paper counts, for the browse view."""
+        order_sql = "n DESC, a.name COLLATE NOCASE" if order == "count" \
+            else "a.name COLLATE NOCASE"
+        rows = self.conn.execute(
+            f"""SELECT a.name, COUNT(p.id) n FROM authors a
+                JOIN paper_authors pa ON pa.author_id=a.id
+                JOIN papers p ON p.id=pa.paper_id AND p.missing=0
+                GROUP BY a.id HAVING n > 0 ORDER BY {order_sql}""").fetchall()
+        return [(r["name"], r["n"]) for r in rows]
+
+    # ---- citations ----------------------------------------------------
+    def set_citations(self, paper_id, count, src, when):
+        self.conn.execute(
+            "UPDATE papers SET citations=?, citations_src=?, citations_at=? WHERE id=?",
+            (count, src, when, paper_id))
+
+    def backfill(self, paper_id, year=None, doi=None, venue=None, ext_id=None):
+        """Fill in metadata discovered online, without clobbering existing values."""
+        row = self.conn.execute("SELECT year, doi, venue, ext_id FROM papers WHERE id=?",
+                                (paper_id,)).fetchone()
+        if year and not row["year"]:
+            self.conn.execute("UPDATE papers SET year=? WHERE id=?", (year, paper_id))
+        if doi and not row["doi"]:
+            self.conn.execute("UPDATE papers SET doi=? WHERE id=?", (doi, paper_id))
+        if venue and not row["venue"]:
+            self.conn.execute("UPDATE papers SET venue=? WHERE id=?", (venue, paper_id))
+        if ext_id:
+            self.conn.execute("UPDATE papers SET ext_id=? WHERE id=?", (ext_id, paper_id))
+
+    # ---- references (works our papers cite) ---------------------------
+    def upsert_ref(self, ext_id, title=None, year=None, authors=None,
+                   citations=None, doi=None):
+        """Insert a referenced work (or fill in its metadata) and return its id."""
+        row = self.conn.execute("SELECT id FROM refs WHERE ext_id=?", (ext_id,)).fetchone()
+        auth_str = ", ".join(authors) if isinstance(authors, (list, tuple)) else authors
+        if row is None:
+            cur = self.conn.execute(
+                "INSERT INTO refs(ext_id, title, year, authors, citations, doi) "
+                "VALUES(?,?,?,?,?,?)", (ext_id, title, year, auth_str, citations, doi))
+            return cur.lastrowid
+        rid = row["id"]
+        if title is not None:  # metadata-resolution pass: fill the details in
+            self.conn.execute(
+                "UPDATE refs SET title=?, year=?, authors=?, citations=?, doi=? WHERE id=?",
+                (title, year, auth_str, citations, doi, rid))
+        return rid
+
+    def link_ref(self, paper_id, ref_id):
+        self.conn.execute(
+            "INSERT OR IGNORE INTO paper_refs(paper_id, ref_id) VALUES(?,?)",
+            (paper_id, ref_id))
+
+    def clear_paper_refs(self, paper_id):
+        self.conn.execute("DELETE FROM paper_refs WHERE paper_id=?", (paper_id,))
+
+    def clear_all_refs(self):
+        self.conn.execute("DELETE FROM paper_refs")
+        self.conn.execute("DELETE FROM refs")
+        self.conn.execute("UPDATE papers SET refs_fetched=NULL")
+        self.conn.commit()
+
+    def set_refs_fetched(self, paper_id, when):
+        self.conn.execute("UPDATE papers SET refs_fetched=? WHERE id=?", (when, paper_id))
+
+    def papers_for_refs(self, only_new=True):
+        """(id, title, filename, year, doi) for papers to fetch references for."""
+        sql = "SELECT id, title, filename, year, doi FROM papers WHERE missing=0"
+        if only_new:
+            sql += " AND refs_fetched IS NULL"
+        return [(r["id"], r["title"], r["filename"], r["year"], r["doi"])
+                for r in self.conn.execute(sql).fetchall()]
+
+    def prune_orphan_refs(self):
+        self.conn.execute(
+            "DELETE FROM refs WHERE id NOT IN (SELECT ref_id FROM paper_refs)")
+
+    def library_oa_ids(self):
+        """Bare OpenAlex ids of papers in the library (to flag in-library refs)."""
+        ids = set()
+        for r in self.conn.execute(
+                "SELECT ext_id FROM papers WHERE ext_id LIKE '%openalex.org/%'"):
+            ids.add(r["ext_id"].rstrip("/").split("/")[-1])
+        return ids
+
+    def top_references(self, limit=1000, search=None):
+        """Referenced works ranked by how many library papers cite them."""
+        sql = ["""SELECT r.id, r.ext_id, r.title, r.year, r.authors, r.citations,
+                         r.doi, COUNT(pr.paper_id) AS n
+                  FROM refs r JOIN paper_refs pr ON pr.ref_id=r.id"""]
+        args = []
+        if search:
+            sql.append("WHERE r.title LIKE ? OR r.authors LIKE ?")
+            like = f"%{search}%"
+            args += [like, like]
+        sql.append("GROUP BY r.id ORDER BY n DESC, (r.title IS NULL) ASC, "
+                   "COALESCE(r.citations,0) DESC, r.title COLLATE NOCASE LIMIT ?")
+        args.append(limit)
+        rows = self.conn.execute(" ".join(sql), args).fetchall()
+        return [dict(r) for r in rows]
+
+    def citing_papers(self, ref_id):
+        """Library papers that cite the given reference."""
+        rows = self.conn.execute(
+            """SELECT p.id, p.title, p.filename, p.category FROM papers p
+               JOIN paper_refs pr ON pr.paper_id=p.id
+               WHERE pr.ref_id=? ORDER BY p.title COLLATE NOCASE""", (ref_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def refs_stats(self):
+        c = self.conn.execute
+        return {
+            "refs": c("SELECT COUNT(*) n FROM refs").fetchone()["n"],
+            "links": c("SELECT COUNT(*) n FROM paper_refs").fetchone()["n"],
+            "fetched": c("SELECT COUNT(*) n FROM papers WHERE refs_fetched IS NOT NULL "
+                         "AND missing=0").fetchone()["n"],
+        }
+
+    # ---- relations ----------------------------------------------------
+    def add_relation(self, src_id, dst_id, kind="related"):
+        if src_id == dst_id:
+            return
+        self.conn.execute(
+            "INSERT OR IGNORE INTO relations(src_id, dst_id, kind) VALUES(?,?,?)",
+            (src_id, dst_id, kind))
+
+    def remove_relation(self, rel_id):
+        self.conn.execute("DELETE FROM relations WHERE id=?", (rel_id,))
+
+    def get_relations(self, paper_id):
+        """Return relations touching this paper (both directions)."""
+        rows = self.conn.execute(
+            """SELECT r.id, r.kind, r.src_id, r.dst_id,
+                      ps.title AS src_title, ps.filename AS src_file,
+                      pd.title AS dst_title, pd.filename AS dst_file
+               FROM relations r
+               JOIN papers ps ON ps.id=r.src_id
+               JOIN papers pd ON pd.id=r.dst_id
+               WHERE r.src_id=? OR r.dst_id=?
+               ORDER BY r.kind""", (paper_id, paper_id)).fetchall()
+        out = []
+        for r in rows:
+            if r["src_id"] == paper_id:
+                other_id, label = r["dst_id"], (r["dst_title"] or r["dst_file"])
+                direction = "→"
+            else:
+                other_id, label = r["src_id"], (r["src_title"] or r["src_file"])
+                direction = "←"
+            out.append({"rel_id": r["id"], "kind": r["kind"], "direction": direction,
+                        "other_id": other_id, "other_label": label})
+        return out
+
+    # ---- queries for the UI ------------------------------------------
+    def categories(self):
+        rows = self.conn.execute(
+            """SELECT category, COUNT(*) n FROM papers
+               WHERE missing=0 GROUP BY category ORDER BY category COLLATE NOCASE"""
+        ).fetchall()
+        return [(r["category"], r["n"]) for r in rows]
+
+    def list_papers(self, category=None, search=None, tag=None, author=None,
+                    include_missing=False):
+        sql = ["SELECT * FROM papers WHERE 1=1"]
+        args = []
+        if not include_missing:
+            sql.append("AND missing=0")
+        if category and category != "__ALL__":
+            sql.append("AND category=?")
+            args.append(category)
+        if author:
+            sql.append("""AND id IN (SELECT pa.paper_id FROM paper_authors pa
+                          JOIN authors a ON a.id=pa.author_id WHERE a.name=?)""")
+            args.append(author)
+        if tag:
+            sql.append("""AND id IN (SELECT pt.paper_id FROM paper_tags pt
+                          JOIN tags t ON t.id=pt.tag_id WHERE t.name=?)""")
+            args.append(tag)
+        if search:
+            like = f"%{search}%"
+            sql.append("""AND (title LIKE ? OR filename LIKE ? OR venue LIKE ?
+                          OR id IN (SELECT pa.paper_id FROM paper_authors pa
+                                    JOIN authors a ON a.id=pa.author_id
+                                    WHERE a.name LIKE ?))""")
+            args += [like, like, like, like]
+        sql.append("ORDER BY COALESCE(NULLIF(title,''), filename) COLLATE NOCASE")
+        rows = self.conn.execute(" ".join(sql), args).fetchall()
+        return [self._row_to_paper(r) for r in rows]
+
+    def get_paper(self, paper_id):
+        r = self.conn.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()
+        return self._row_to_paper(r) if r else None
+
+    def _row_to_paper(self, r):
+        p = dict(r)
+        p["authors"] = self.get_authors(r["id"])
+        p["tags"] = self.get_tags(r["id"])
+        p["abspath"] = os.path.join(self.root, r["relpath"])
+        return p
+
+    def update_paper(self, paper_id, title=None, year=None, venue=None, doi=None,
+                     abstract=None, notes=None, rating=None, authors=None, tags=None):
+        sets, args = [], []
+        for col, val in (("title", title), ("venue", venue), ("doi", doi),
+                         ("abstract", abstract), ("notes", notes)):
+            if val is not None:
+                sets.append(f"{col}=?")
+                args.append(val)
+        if year is not None:
+            sets.append("year=?")
+            args.append(year if year else None)
+        if rating is not None:
+            sets.append("rating=?")
+            args.append(rating)
+        if sets:
+            args.append(paper_id)
+            self.conn.execute(f"UPDATE papers SET {', '.join(sets)} WHERE id=?", args)
+        if authors is not None:
+            self.set_authors(paper_id, authors)
+        if tags is not None:
+            self.set_tags(paper_id, tags)
+        self.conn.commit()
+
+    def stats(self):
+        c = self.conn.execute
+        return {
+            "papers": c("SELECT COUNT(*) n FROM papers WHERE missing=0").fetchone()["n"],
+            "missing": c("SELECT COUNT(*) n FROM papers WHERE missing=1").fetchone()["n"],
+            "authors": c("SELECT COUNT(*) n FROM authors").fetchone()["n"],
+            "categories": c("SELECT COUNT(DISTINCT category) n FROM papers WHERE missing=0").fetchone()["n"],
+            "relations": c("SELECT COUNT(*) n FROM relations").fetchone()["n"],
+        }

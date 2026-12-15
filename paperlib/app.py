@@ -1,0 +1,985 @@
+"""Tkinter desktop UI for the paper library.
+
+Layout:
+  ┌───────────── toolbar (search · rescan · stats) ─────────────┐
+  │ categories │            paper table              │  detail  │
+  │   + tags   │  (title · authors · year · cat)     │  editor  │
+  └─────────────────────────────────────────────────────────────┘
+
+The UI is read/write for metadata, tags, notes and paper-to-paper relations,
+but never modifies the PDF files themselves.
+"""
+
+import os
+import platform
+import queue
+import subprocess
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+
+from . import db, scanner, config, enrich
+from .db import RELATION_KINDS
+
+ALL = "__ALL__"
+
+
+def open_path(path):
+    """Open a file or folder with the OS default handler."""
+    try:
+        if platform.system() == "Darwin":
+            subprocess.Popen(["open", path])
+        elif platform.system() == "Windows":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        messagebox.showerror("Cannot open", str(e))
+
+
+class App(ttk.Frame):
+    def __init__(self, master, lib):
+        super().__init__(master, padding=0)
+        self.lib = lib
+        self.pack(fill="both", expand=True)
+        self.current_id = None
+        self.papers = []          # currently displayed paper dicts
+        self.cat_filter = ALL
+        self.tag_filter = None
+        self.author_filter = None
+
+        self._build_style()
+        self._build_toolbar()
+        self._build_panes()
+        self.refresh_sidebar()
+        self.reload_list()
+        self.update_status()
+
+    # ------------------------------------------------------------------
+    def _build_style(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("aqua")  # native mac look when available
+        except tk.TclError:
+            pass
+        style.configure("Treeview", rowheight=24)
+        style.configure("Detail.TLabel", foreground="#666")
+
+    def _build_toolbar(self):
+        bar = ttk.Frame(self, padding=(8, 6))
+        bar.pack(side="top", fill="x")
+
+        ttk.Label(bar, text="🔍").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._on_search())
+        ent = ttk.Entry(bar, textvariable=self.search_var, width=40)
+        ent.pack(side="left", padx=(4, 12))
+        ent.bind("<Escape>", lambda e: self.search_var.set(""))
+
+        ttk.Button(bar, text="↻ Rescan", command=self.rescan).pack(side="left")
+        ttk.Button(bar, text="⬇ Update citations",
+                   command=self.update_citations_all).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="📊 Most-referenced",
+                   command=self.open_references).pack(side="left", padx=(6, 0))
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.status_var, style="Detail.TLabel").pack(
+            side="right")
+
+    def _build_panes(self):
+        outer = ttk.Panedwindow(self, orient="horizontal")
+        outer.pack(fill="both", expand=True)
+
+        # --- left: categories + tags ---
+        left = ttk.Frame(outer, width=210)
+        self.side = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.side.pack(fill="both", expand=True, padx=4, pady=4)
+        self.side.bind("<<TreeviewSelect>>", self._on_sidebar_select)
+        outer.add(left, weight=0)
+
+        # --- middle: paper table ---
+        mid = ttk.Frame(outer)
+        cols = ("title", "authors", "year", "cites", "category")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings",
+                                 selectmode="browse")
+        headings = {"title": ("Title", 340), "authors": ("Authors", 190),
+                    "year": ("Year", 55), "cites": ("Cites", 60),
+                    "category": ("Category", 120)}
+        self._sort_state = {}
+        for c, (label, w) in headings.items():
+            self.tree.heading(c, text=label,
+                              command=lambda c=c: self._sort_by(c))
+            anchor = "center" if c in ("year", "cites") else "w"
+            self.tree.column(c, width=w, anchor=anchor,
+                             stretch=(c in ("title", "authors")))
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscroll=vsb.set)
+        self.tree.tag_configure("missing", foreground="#bbb")
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", lambda e: self.open_current_pdf())
+        outer.add(mid, weight=3)
+
+        # --- right: detail editor ---
+        right = ttk.Frame(outer, width=340)
+        self._build_detail(right)
+        outer.add(right, weight=1)
+
+    def _build_detail(self, parent):
+        wrap = ttk.Frame(parent, padding=10)
+        wrap.pack(fill="both", expand=True)
+
+        self.d_title = self._field(wrap, "Title")
+        self.d_authors = self._field(wrap, "Authors (comma-separated)")
+        row = ttk.Frame(wrap); row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="Year").pack(side="left")
+        self.d_year = ttk.Entry(row, width=8); self.d_year.pack(side="left", padx=(6, 16))
+        ttk.Label(row, text="Venue").pack(side="left")
+        self.d_venue = ttk.Entry(row, width=16); self.d_venue.pack(side="left", padx=6)
+        self.d_doi = self._field(wrap, "DOI")
+        self.d_tags = self._field(wrap, "Tags (comma-separated)")
+
+        # citations
+        cite_row = ttk.Frame(wrap); cite_row.pack(fill="x", pady=(0, 6))
+        self.cite_var = tk.StringVar(value="Citations: —")
+        ttk.Label(cite_row, textvariable=self.cite_var).pack(side="left")
+        ttk.Button(cite_row, text="↻ Fetch", width=8,
+                   command=self.fetch_one_citation).pack(side="right")
+
+        ttk.Label(wrap, text="Notes").pack(anchor="w")
+        self.d_notes = tk.Text(wrap, height=5, wrap="word")
+        self.d_notes.pack(fill="x", pady=(0, 6))
+
+        # relations
+        rel_hdr = ttk.Frame(wrap); rel_hdr.pack(fill="x")
+        ttk.Label(rel_hdr, text="Related papers").pack(side="left")
+        ttk.Button(rel_hdr, text="+ Link", width=7,
+                   command=self.add_relation_dialog).pack(side="right")
+        self.rel_list = tk.Listbox(wrap, height=4)
+        self.rel_list.pack(fill="x", pady=(0, 2))
+        self.rel_list.bind("<Double-1>", self._open_related)
+        relbtn = ttk.Frame(wrap); relbtn.pack(fill="x", pady=(0, 6))
+        ttk.Button(relbtn, text="Go to", command=self._goto_related).pack(side="left")
+        ttk.Button(relbtn, text="Unlink", command=self._unlink_related).pack(side="left", padx=4)
+
+        # actions
+        act = ttk.Frame(wrap); act.pack(fill="x", side="bottom")
+        ttk.Button(act, text="💾 Save", command=self.save_current).pack(side="left")
+        ttk.Button(act, text="📄 Open PDF", command=self.open_current_pdf).pack(side="left", padx=4)
+        ttk.Button(act, text="📁 Finder", command=self.reveal_current).pack(side="left")
+        self.src_var = tk.StringVar(value="")
+        ttk.Label(wrap, textvariable=self.src_var, style="Detail.TLabel").pack(
+            side="bottom", anchor="w", pady=(6, 0))
+
+    def _field(self, parent, label):
+        ttk.Label(parent, text=label).pack(anchor="w")
+        e = ttk.Entry(parent)
+        e.pack(fill="x", pady=(0, 6))
+        return e
+
+    # ------------------------------------------------------------------
+    # sidebar
+    def refresh_sidebar(self):
+        self.side.delete(*self.side.get_children())
+        self.side.insert("", "end", iid="all",
+                         text=f"📚 All papers ({self.lib.stats()['papers']})",
+                         open=True)
+        cat_root = self.side.insert("", "end", iid="cat_root", text="Categories", open=True)
+        for name, n in self.lib.categories():
+            self.side.insert(cat_root, "end", iid=f"cat::{name}", text=f"{name} ({n})")
+        tags = self.lib.all_tags()
+        if tags:
+            tag_root = self.side.insert("", "end", iid="tag_root", text="Tags", open=True)
+            for name, n in tags:
+                self.side.insert(tag_root, "end", iid=f"tag::{name}", text=f"🏷 {name} ({n})")
+
+        # Authors, most-prolific first. Collapsed by default since the list is long.
+        authors = self.lib.all_authors(order="count")
+        if authors:
+            auth_root = self.side.insert(
+                "", "end", iid="auth_root",
+                text=f"Authors ({len(authors)})", open=False)
+            for name, n in authors:
+                self.side.insert(auth_root, "end", iid=f"auth::{name}",
+                                 text=f"👤 {name} ({n})")
+
+    def _set_filter(self, cat=ALL, tag=None, author=None):
+        self.cat_filter, self.tag_filter, self.author_filter = cat, tag, author
+
+    def _on_sidebar_select(self, _evt):
+        sel = self.side.focus()
+        if sel == "all":
+            self._set_filter()
+        elif sel.startswith("cat::"):
+            self._set_filter(cat=sel[5:])
+        elif sel.startswith("tag::"):
+            self._set_filter(tag=sel[5:])
+        elif sel.startswith("auth::"):
+            self._set_filter(author=sel[6:])
+        else:
+            return
+        self.reload_list()
+
+    # ------------------------------------------------------------------
+    # paper list
+    def reload_list(self, select_id=None):
+        search = self.search_var.get().strip() or None
+        self.papers = self.lib.list_papers(
+            category=self.cat_filter, search=search, tag=self.tag_filter,
+            author=self.author_filter)
+        self._populate_tree()
+        self.update_status()
+        if select_id:
+            self._select_in_tree(select_id)
+
+    def _populate_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for p in self.papers:
+            authors = ", ".join(p["authors"][:3])
+            if len(p["authors"]) > 3:
+                authors += " et al."
+            title = p["title"] or p["filename"]
+            tags = ("missing",) if p["missing"] else ()
+            cites = p["citations"] if p["citations"] is not None else ""
+            self.tree.insert("", "end", iid=str(p["id"]),
+                             values=(title, authors, p["year"] or "", cites,
+                                     p["category"]),
+                             tags=tags)
+
+    def _sort_by(self, col):
+        reverse = self._sort_state.get(col, False)
+        self._sort_state = {col: not reverse}
+
+        def key(p):
+            if col == "title":
+                return (p["title"] or p["filename"]).lower()
+            if col == "authors":
+                return (p["authors"][0].lower() if p["authors"] else "~")
+            if col == "year":
+                return p["year"] or 0
+            if col == "cites":
+                # Unknown citation counts sort to the bottom either direction.
+                c = p["citations"]
+                if c is None:
+                    return -1 if reverse else float("inf")
+                return c
+            return p["category"].lower()
+
+        self.papers.sort(key=key, reverse=reverse)
+        self._populate_tree()
+        if self.current_id:
+            self._select_in_tree(self.current_id)
+
+    def _select_in_tree(self, pid):
+        iid = str(pid)
+        if iid in self.tree.get_children():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+
+    def _on_search(self):
+        self.reload_list()
+
+    # ------------------------------------------------------------------
+    # detail editor
+    def _on_select(self, _evt):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self.load_detail(int(sel[0]))
+
+    def load_detail(self, pid):
+        p = self.lib.get_paper(pid)
+        if not p:
+            return
+        self.current_id = pid
+        self._set_entry(self.d_title, p["title"] or "")
+        self._set_entry(self.d_authors, ", ".join(p["authors"]))
+        self._set_entry(self.d_year, p["year"] or "")
+        self._set_entry(self.d_venue, p["venue"] or "")
+        self._set_entry(self.d_doi, p["doi"] or "")
+        self._set_entry(self.d_tags, ", ".join(p["tags"]))
+        self.d_notes.delete("1.0", "end")
+        self.d_notes.insert("1.0", p["notes"] or "")
+        src = p["meta_source"] or "?"
+        miss = "  ⚠ file missing" if p["missing"] else ""
+        self.src_var.set(f"{p['filename']}  ·  metadata: {src}{miss}")
+        self._set_cite_label(p)
+        self._load_relations(pid)
+
+    def _set_cite_label(self, p):
+        if p["citations"] is None:
+            self.cite_var.set("Citations: — (not fetched)")
+        else:
+            extra = f" · {p['citations_src']}" if p["citations_src"] else ""
+            self.cite_var.set(f"Citations: {p['citations']}{extra}")
+
+    def _set_entry(self, entry, value):
+        entry.delete(0, "end")
+        entry.insert(0, str(value))
+
+    def _load_relations(self, pid):
+        self.rel_list.delete(0, "end")
+        self._rel_rows = self.lib.get_relations(pid)
+        for r in self._rel_rows:
+            self.rel_list.insert("end", f"{r['direction']} [{r['kind']}] {r['other_label']}")
+
+    def save_current(self):
+        if not self.current_id:
+            return
+        year_raw = self.d_year.get().strip()
+        try:
+            year = int(year_raw) if year_raw else 0
+        except ValueError:
+            messagebox.showwarning("Invalid year", "Year must be a number.")
+            return
+        authors = [a.strip() for a in self.d_authors.get().split(",") if a.strip()]
+        tags = [t.strip() for t in self.d_tags.get().split(",") if t.strip()]
+        self.lib.update_paper(
+            self.current_id,
+            title=self.d_title.get().strip(),
+            year=year,
+            venue=self.d_venue.get().strip(),
+            doi=self.d_doi.get().strip(),
+            notes=self.d_notes.get("1.0", "end").strip(),
+            authors=authors, tags=tags,
+        )
+        self.refresh_sidebar()
+        self.reload_list(select_id=self.current_id)
+        self.status_var.set("Saved.")
+
+    # ------------------------------------------------------------------
+    # relations
+    def add_relation_dialog(self):
+        if not self.current_id:
+            return
+        RelationDialog(self, self.current_id)
+
+    def _selected_rel(self):
+        idx = self.rel_list.curselection()
+        if not idx:
+            return None
+        return self._rel_rows[idx[0]]
+
+    def _goto_related(self):
+        r = self._selected_rel()
+        if r:
+            self.reload_list(select_id=r["other_id"])
+            self.load_detail(r["other_id"])
+
+    def _open_related(self, _evt):
+        self._goto_related()
+
+    def _unlink_related(self):
+        r = self._selected_rel()
+        if r:
+            self.lib.remove_relation(r["rel_id"])
+            self.lib.conn.commit()
+            self._load_relations(self.current_id)
+            self.update_status()
+
+    # ------------------------------------------------------------------
+    # pdf actions
+    def open_current_pdf(self):
+        if not self.current_id:
+            return
+        p = self.lib.get_paper(self.current_id)
+        if p and os.path.exists(p["abspath"]):
+            open_path(p["abspath"])
+        else:
+            messagebox.showwarning("Not found", "The PDF file is missing on disk.")
+
+    def reveal_current(self):
+        if not self.current_id:
+            return
+        p = self.lib.get_paper(self.current_id)
+        if p:
+            folder = os.path.dirname(p["abspath"])
+            open_path(folder if os.path.exists(folder) else self.lib.root)
+
+    # ------------------------------------------------------------------
+    def update_status(self):
+        s = self.lib.stats()
+        shown = len(self.papers)
+        self.status_var.set(
+            f"{shown} shown · {s['papers']} papers · {s['authors']} authors · "
+            f"{s['relations']} links" + (f" · {s['missing']} missing" if s["missing"] else ""))
+
+    def rescan(self):
+        """Scan in a worker thread; marshal progress to Tk through a queue.
+
+        A fresh DB connection is opened inside the worker because SQLite
+        connections are bound to the thread that created them. The main
+        connection only reads the results after the worker commits.
+        """
+        if getattr(self, "_scanning", False):
+            return
+        self._scanning = True
+
+        win = tk.Toplevel(self)
+        win.title("Rescanning…")
+        win.geometry("420x110")
+        ttk.Label(win, text="Scanning library for PDFs…").pack(pady=(14, 6))
+        pb = ttk.Progressbar(win, length=380, mode="determinate")
+        pb.pack(pady=4)
+        lbl = ttk.Label(win, text="", style="Detail.TLabel")
+        lbl.pack()
+        win.transient(self.winfo_toplevel())
+        win.grab_set()
+
+        import queue
+        q = queue.Queue()
+
+        def worker():
+            try:
+                worklib = db.Library(self.lib.db_path, self.lib.root)
+                res = scanner.scan(
+                    worklib,
+                    progress=lambda d, t, l: q.put(("progress", d, t, l)))
+                worklib.close()
+                q.put(("done", res))
+            except Exception as e:  # surface scan failures to the UI
+                q.put(("error", str(e)))
+
+        def poll():
+            try:
+                while True:
+                    msg = q.get_nowait()
+                    if msg[0] == "progress":
+                        _, done, total, label = msg
+                        pb["maximum"] = max(total, 1)
+                        pb["value"] = done
+                        lbl.config(text=f"{done}/{total}  {label[:46]}")
+                    elif msg[0] == "done":
+                        self._finish_scan(win, msg[1], None)
+                        return
+                    elif msg[0] == "error":
+                        self._finish_scan(win, None, msg[1])
+                        return
+            except queue.Empty:
+                pass
+            self.after(120, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(120, poll)
+
+    def _finish_scan(self, win, res, error):
+        self._scanning = False
+        try:
+            win.grab_release()
+            win.destroy()
+        except tk.TclError:
+            pass
+        if error:
+            messagebox.showerror("Scan failed", error)
+            return
+        self.refresh_sidebar()
+        self.reload_list(select_id=self.current_id)
+        messagebox.showinfo(
+            "Scan complete",
+            f"Total {res['total']} PDFs\nAdded {res['added']} · "
+            f"Updated {res['updated']} · Skipped {res['skipped']} · "
+            f"Missing {res['missing']}")
+
+    # ------------------------------------------------------------------
+    # citations (online)
+    def fetch_one_citation(self):
+        """Fetch the citation count for the selected paper (network off-thread)."""
+        if not self.current_id:
+            return
+        p = self.lib.get_paper(self.current_id)
+        if not p:
+            return
+        pid = self.current_id
+        title = p["title"] or p["filename"]
+        self.cite_var.set("Citations: fetching…")
+
+        def worker():
+            try:
+                res = enrich.lookup(title, p["year"], p["doi"], provider="openalex")
+                self.after(0, lambda: self._apply_one_citation(pid, res, None))
+            except enrich.NetworkError as e:
+                self.after(0, lambda: self._apply_one_citation(pid, None, str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_one_citation(self, pid, res, error):
+        if error:
+            self.cite_var.set("Citations: — (no internet)")
+            messagebox.showwarning("Offline", f"Could not reach the web:\n{error}")
+            return
+        if not res:
+            self.cite_var.set("Citations: — (no match found)")
+            return
+        self.lib.set_citations(pid, res["citations"], res["src"], time.time())
+        self.lib.backfill(pid, year=res.get("year"), doi=res.get("doi"),
+                          venue=res.get("venue"), ext_id=res.get("ext_id"))
+        self.lib.conn.commit()
+        if pid == self.current_id:
+            self.load_detail(pid)
+        self.reload_list(select_id=self.current_id)
+
+    def update_citations_all(self):
+        """Batch-fetch citation counts for the whole library in a worker thread."""
+        if getattr(self, "_scanning", False) or getattr(self, "_enriching", False):
+            return
+        refetch_all = messagebox.askyesno(
+            "Update citations",
+            "Fetch citation counts from the web (needs internet).\n\n"
+            "Yes — re-fetch ALL papers (refresh existing counts)\n"
+            "No  — only papers without a count yet")
+        allp = self.lib.list_papers()
+        targets = allp if refetch_all else [p for p in allp if p["citations"] is None]
+        targets = [(p["id"], p["title"] or p["filename"], p["year"], p["doi"])
+                   for p in targets]
+        if not targets:
+            messagebox.showinfo("Up to date", "Every paper already has a citation count.")
+            return
+
+        self._enriching = True
+        cancel = threading.Event()
+        win = tk.Toplevel(self)
+        win.title("Updating citations…")
+        win.geometry("440x130")
+        ttk.Label(win, text="Fetching citation counts from OpenAlex / Semantic Scholar…"
+                  ).pack(pady=(12, 6))
+        pb = ttk.Progressbar(win, length=400, mode="determinate")
+        pb.pack(pady=4)
+        lbl = ttk.Label(win, text="", style="Detail.TLabel"); lbl.pack()
+        ttk.Button(win, text="Stop", command=cancel.set).pack(pady=4)
+        win.transient(self.winfo_toplevel()); win.grab_set()
+        win.protocol("WM_DELETE_WINDOW", cancel.set)
+
+        q = queue.Queue()
+
+        def worker():
+            try:
+                wl = db.Library(self.lib.db_path, self.lib.root)
+            except Exception as e:
+                q.put(("neterror", str(e))); return
+            matched = 0
+            for i, (pid, title, year, doi) in enumerate(targets, 1):
+                if cancel.is_set():
+                    break
+                try:
+                    res = enrich.lookup(title, year, doi, provider="openalex")
+                except enrich.NetworkError as e:
+                    wl.close()
+                    q.put(("neterror", str(e)))
+                    return
+                if res:
+                    wl.set_citations(pid, res["citations"], res["src"], time.time())
+                    wl.backfill(pid, year=res.get("year"), doi=res.get("doi"),
+                                venue=res.get("venue"), ext_id=res.get("ext_id"))
+                    wl.conn.commit()
+                    matched += 1
+                q.put(("progress", i, len(targets), title, matched))
+            wl.close()
+            q.put(("done", matched, cancel.is_set()))
+
+        def poll():
+            try:
+                while True:
+                    msg = q.get_nowait()
+                    if msg[0] == "progress":
+                        _, done, total, title, matched = msg
+                        pb["maximum"] = max(total, 1)
+                        pb["value"] = done
+                        lbl.config(text=f"{done}/{total}  ✓{matched}  {title[:40]}")
+                    elif msg[0] == "done":
+                        self._finish_enrich(win, matched=msg[1], stopped=msg[2],
+                                            error=None, total=len(targets))
+                        return
+                    elif msg[0] == "neterror":
+                        self._finish_enrich(win, matched=0, stopped=False,
+                                            error=msg[1], total=len(targets))
+                        return
+            except queue.Empty:
+                pass
+            self.after(150, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, poll)
+
+    def _finish_enrich(self, win, matched, stopped, error, total):
+        self._enriching = False
+        try:
+            win.grab_release(); win.destroy()
+        except tk.TclError:
+            pass
+        self.reload_list(select_id=self.current_id)
+        if self.current_id:
+            self.load_detail(self.current_id)
+        if error:
+            messagebox.showwarning(
+                "Stopped — no internet",
+                f"Could not reach the citation services:\n{error}\n\n"
+                f"Matched {matched} before stopping.")
+        elif stopped:
+            messagebox.showinfo("Stopped", f"Stopped. Matched {matched} papers.")
+        else:
+            messagebox.showinfo(
+                "Citations updated",
+                f"Matched {matched} of {total} papers.\n"
+                f"{total - matched} had no confident match.")
+
+    # ------------------------------------------------------------------
+    # references
+    def open_references(self):
+        if getattr(self, "_refs_win", None) and self._refs_win.winfo_exists():
+            self._refs_win.lift()
+            return
+        self._refs_win = ReferencesWindow(self)
+
+    def goto_paper(self, pid):
+        """Bring a paper into view in the main window (used from other windows)."""
+        self._set_filter()
+        self.search_var.set("")
+        # de-select sidebar filters visually
+        if "all" in self.side.get_children():
+            self.side.selection_set("all")
+        self.reload_list(select_id=pid)
+        self.load_detail(pid)
+        self.winfo_toplevel().lift()
+
+
+class RelationDialog(tk.Toplevel):
+    """Pick another paper and a relationship kind to link to the current one."""
+
+    def __init__(self, app, src_id):
+        super().__init__(app)
+        self.app = app
+        self.src_id = src_id
+        self.title("Link to another paper")
+        self.geometry("460x420")
+        self.transient(app.winfo_toplevel())
+        self.grab_set()
+
+        ttk.Label(self, text="Relationship:").pack(anchor="w", padx=10, pady=(10, 0))
+        self.kind = tk.StringVar(value=RELATION_KINDS[0])
+        ttk.Combobox(self, textvariable=self.kind, values=RELATION_KINDS,
+                     state="readonly").pack(fill="x", padx=10)
+
+        ttk.Label(self, text="Find paper:").pack(anchor="w", padx=10, pady=(10, 0))
+        self.q = tk.StringVar()
+        self.q.trace_add("write", lambda *_: self._refilter())
+        ttk.Entry(self, textvariable=self.q).pack(fill="x", padx=10)
+
+        self.lb = tk.Listbox(self)
+        self.lb.pack(fill="both", expand=True, padx=10, pady=8)
+        self.lb.bind("<Double-1>", lambda e: self._do_link())
+
+        btns = ttk.Frame(self); btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="Link", command=self._do_link).pack(side="right")
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+
+        self._all = [p for p in app.lib.list_papers() if p["id"] != src_id]
+        self._refilter()
+
+    def _refilter(self):
+        q = self.q.get().lower().strip()
+        self._shown = [p for p in self._all
+                       if not q or q in (p["title"] or p["filename"]).lower()
+                       or any(q in a.lower() for a in p["authors"])]
+        self.lb.delete(0, "end")
+        for p in self._shown[:300]:
+            self.lb.insert("end", (p["title"] or p["filename"])[:70])
+
+    def _do_link(self):
+        idx = self.lb.curselection()
+        if not idx:
+            return
+        dst = self._shown[idx[0]]
+        self.app.lib.add_relation(self.src_id, dst["id"], self.kind.get())
+        self.app.lib.conn.commit()
+        self.app._load_relations(self.src_id)
+        self.app.update_status()
+        self.destroy()
+
+
+class ReferencesWindow(tk.Toplevel):
+    """Aggregated view of the works your papers cite, ranked by how many of
+    your papers cite each one. Build the index from OpenAlex on demand."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.lib = app.lib
+        self.title("Most-referenced works")
+        self.geometry("900x600")
+        self.transient(app.winfo_toplevel())
+        self._building = False
+        self._rows = []
+
+        # toolbar
+        bar = ttk.Frame(self, padding=(8, 6)); bar.pack(fill="x")
+        self.build_btn = ttk.Button(bar, text="⬇ Build / refresh index",
+                                    command=self.build_index)
+        self.build_btn.pack(side="left")
+        ttk.Label(bar, text="  🔍").pack(side="left")
+        self.q = tk.StringVar()
+        self.q.trace_add("write", lambda *_: self.reload())
+        ttk.Entry(bar, textvariable=self.q, width=30).pack(side="left", padx=4)
+        self.info = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.info, style="Detail.TLabel").pack(side="right")
+
+        # progress (only visible while building)
+        self.prog_frame = ttk.Frame(self, padding=(8, 0))
+        self.pb = ttk.Progressbar(self.prog_frame, length=400, mode="determinate")
+        self.pb.pack(side="left", padx=(0, 8))
+        self.prog_lbl = ttk.Label(self.prog_frame, text="", style="Detail.TLabel")
+        self.prog_lbl.pack(side="left")
+        self.stop_btn = ttk.Button(self.prog_frame, text="Stop")
+        self.stop_btn.pack(side="right")
+
+        # main split: table on top, citing-papers list below
+        pan = ttk.Panedwindow(self, orient="vertical"); pan.pack(fill="both", expand=True)
+        top = ttk.Frame(pan)
+        cols = ("n", "title", "year", "authors", "cites", "inlib")
+        self.tree = ttk.Treeview(top, columns=cols, show="headings", selectmode="browse")
+        labels = {"n": ("Cited by", 70), "title": ("Reference", 360),
+                  "year": ("Year", 55), "authors": ("Authors", 170),
+                  "cites": ("Total cites", 80), "inlib": ("In lib", 50)}
+        self._sort_state = {}
+        for c, (lab, w) in labels.items():
+            self.tree.heading(c, text=lab, command=lambda c=c: self._sort_by(c))
+            anchor = "center" if c in ("n", "year", "cites", "inlib") else "w"
+            self.tree.column(c, width=w, anchor=anchor,
+                             stretch=(c in ("title", "authors")))
+        vsb = ttk.Scrollbar(top, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscroll=vsb.set)
+        self.tree.tag_configure("inlib", background="#eef7ee")
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        pan.add(top, weight=3)
+
+        bot = ttk.Frame(pan)
+        ttk.Label(bot, text="Cited by these papers in your library "
+                  "(double-click to open):").pack(anchor="w", padx=4)
+        self.citing = tk.Listbox(bot, height=6)
+        self.citing.pack(fill="both", expand=True, padx=4, pady=4)
+        self.citing.bind("<Double-1>", self._open_citing)
+        pan.add(bot, weight=1)
+
+        self.reload()
+
+    # ------------------------------------------------------------------
+    def reload(self):
+        search = self.q.get().strip() or None
+        self._rows = self.lib.top_references(limit=2000, search=search)
+        in_lib = self.lib.library_oa_ids()
+        for r in self._rows:
+            r["_inlib"] = r["ext_id"] in in_lib
+        self._populate()
+        rs = self.lib.refs_stats()
+        st = self.lib.stats()
+        self.info.set(f"{rs['refs']} unique refs · from {rs['fetched']}/{st['papers']} "
+                      f"papers indexed")
+
+    def _populate(self):
+        self.tree.delete(*self.tree.get_children())
+        for r in self._rows:
+            self.tree.insert(
+                "", "end", iid=str(r["id"]),
+                values=(r["n"], r["title"] or "(unresolved)", r["year"] or "",
+                        r["authors"] or "", r["citations"] if r["citations"] is not None
+                        else "", "★" if r["_inlib"] else ""),
+                tags=("inlib",) if r["_inlib"] else ())
+
+    def _sort_by(self, col):
+        rev = self._sort_state.get(col, col in ("n", "cites"))  # counts default desc
+        self._sort_state = {col: not rev}
+        keymap = {
+            "n": lambda r: r["n"],
+            "title": lambda r: (r["title"] or "~").lower(),
+            "year": lambda r: r["year"] or 0,
+            "authors": lambda r: (r["authors"] or "~").lower(),
+            "cites": lambda r: r["citations"] or 0,
+            "inlib": lambda r: r["_inlib"],
+        }
+        self._rows.sort(key=keymap[col], reverse=rev)
+        self._populate()
+
+    def _on_select(self, _evt):
+        sel = self.tree.selection()
+        self.citing.delete(0, "end")
+        if not sel:
+            return
+        self._citing_rows = self.lib.citing_papers(int(sel[0]))
+        for p in self._citing_rows:
+            self.citing.insert("end", f"{p['title'] or p['filename']}  ·  {p['category']}")
+
+    def _open_citing(self, _evt):
+        idx = self.citing.curselection()
+        if idx and getattr(self, "_citing_rows", None):
+            self.app.goto_paper(self._citing_rows[idx[0]]["id"])
+
+    # ------------------------------------------------------------------
+    def build_index(self):
+        if self._building:
+            return
+        targets_all = self.lib.papers_for_refs(only_new=False)
+        todo_new = self.lib.papers_for_refs(only_new=True)
+        if not targets_all:
+            messagebox.showinfo("No papers", "Scan your library first.", parent=self)
+            return
+        if todo_new and len(todo_new) < len(targets_all):
+            refetch = messagebox.askyesno(
+                "Build reference index",
+                f"Fetch references from OpenAlex (needs internet).\n\n"
+                f"Yes — re-fetch ALL {len(targets_all)} papers\n"
+                f"No  — only the {len(todo_new)} not done yet",
+                parent=self)
+            targets = targets_all if refetch else todo_new
+        else:
+            if not messagebox.askyesno(
+                    "Build reference index",
+                    f"Fetch references for {len(targets_all)} papers from OpenAlex?\n"
+                    "(Needs internet; takes a few minutes.)", parent=self):
+                return
+            targets = targets_all
+
+        self._building = True
+        self.build_btn.config(state="disabled")
+        self.prog_frame.pack(fill="x", before=self.tree.master.master)
+        cancel = threading.Event()
+        self.stop_btn.config(command=cancel.set)
+        q = queue.Queue()
+
+        def worker():
+            try:
+                wl = db.Library(self.lib.db_path, self.lib.root)
+            except Exception as e:
+                q.put(("error", str(e))); return
+            if len(targets) == len(targets_all):
+                wl.clear_all_refs()
+            seen_ids = set()
+            n_papers = len(targets)
+            for i, (pid, title, filename, year, doi) in enumerate(targets, 1):
+                if cancel.is_set():
+                    break
+                try:
+                    res = enrich.fetch_references(title or filename, year, doi)
+                except enrich.NetworkError as e:
+                    wl.close(); q.put(("error", str(e))); return
+                wl.clear_paper_refs(pid)
+                if res:
+                    for rid_ext in res["referenced_ids"]:
+                        ref_id = wl.upsert_ref(rid_ext)
+                        wl.link_ref(pid, ref_id)
+                        seen_ids.add(rid_ext)
+                wl.set_refs_fetched(pid, time.time())
+                wl.conn.commit()
+                q.put(("p1", i, n_papers, title or filename))
+
+            # resolve titles/metadata for references still missing details
+            if not cancel.is_set():
+                unresolved = [r["ext_id"] for r in wl.conn.execute(
+                    "SELECT ext_id FROM refs WHERE title IS NULL").fetchall()]
+                total = len(unresolved)
+                for start in range(0, total, 50):
+                    if cancel.is_set():
+                        break
+                    chunk = unresolved[start:start + 50]
+                    try:
+                        meta = enrich.resolve_works(chunk)
+                    except enrich.NetworkError:
+                        break  # keep what we have; titles can be resolved next run
+                    for ext_id, m in meta.items():
+                        wl.upsert_ref(ext_id, title=m["title"], year=m["year"],
+                                      authors=m["authors"], citations=m["citations"],
+                                      doi=m["doi"])
+                    wl.conn.commit()
+                    q.put(("p2", min(start + 50, total), total))
+            stats = wl.refs_stats()
+            wl.close()
+            q.put(("done", stats, cancel.is_set()))
+
+        def poll():
+            try:
+                while True:
+                    msg = q.get_nowait()
+                    if msg[0] == "p1":
+                        _, done, total, label = msg
+                        self.pb["maximum"] = max(total, 1); self.pb["value"] = done
+                        self.prog_lbl.config(text=f"references: {done}/{total}  {label[:38]}")
+                    elif msg[0] == "p2":
+                        done, total = msg[1], msg[2]
+                        self.pb["maximum"] = max(total, 1); self.pb["value"] = done
+                        self.prog_lbl.config(text=f"resolving titles: {done}/{total}")
+                    elif msg[0] == "done":
+                        self._finish_build(msg[1], msg[2], None)
+                        return
+                    elif msg[0] == "error":
+                        self._finish_build(None, False, msg[1])
+                        return
+            except queue.Empty:
+                pass
+            self.after(150, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, poll)
+
+    def _finish_build(self, stats, stopped, error):
+        self._building = False
+        self.build_btn.config(state="normal")
+        self.prog_frame.pack_forget()
+        self.reload()
+        if error:
+            messagebox.showwarning("Stopped — no internet",
+                                   f"Could not reach OpenAlex:\n{error}", parent=self)
+        elif stopped:
+            messagebox.showinfo("Stopped",
+                                f"Stopped. {stats['refs']} references indexed so far.",
+                                parent=self)
+        else:
+            messagebox.showinfo(
+                "Reference index built",
+                f"{stats['refs']} unique references across "
+                f"{stats['links']} citations from {stats['fetched']} papers.",
+                parent=self)
+
+
+def main():
+    from tkinter import filedialog
+
+    win = tk.Tk()
+    win.withdraw()
+
+    # The frozen .app may not know where the papers live yet (it can't assume its
+    # own location, since a signed app can't sit in an iCloud-synced folder).
+    root_dir = config.library_root()
+    if not root_dir or not os.path.isdir(root_dir):
+        messagebox.showinfo(
+            "Choose your papers folder",
+            "Select the folder that contains your category sub-folders of PDFs.")
+        root_dir = filedialog.askdirectory(title="Choose your papers folder")
+        if not root_dir:
+            win.destroy()
+            return
+        config.set_library_root(root_dir)
+
+    dbp = config.db_path()
+    lib = db.Library(dbp, root_dir)
+
+    win.deiconify()
+    win.title(f"PaperLibrary — {root_dir}")
+    win.geometry("1180x720")
+    app = App(win, lib)
+
+    # First run with an empty DB: offer to scan immediately.
+    if lib.stats()["papers"] == 0:
+        win.after(300, lambda: app.rescan()
+                  if messagebox.askyesno(
+                      "Welcome to PaperLibrary",
+                      f"No papers indexed yet.\n\nScan\n{root_dir}\nfor PDFs now?")
+                  else None)
+
+    win.protocol("WM_DELETE_WINDOW", lambda: (lib.close(), win.destroy()))
+    win.mainloop()
+
+
+if __name__ == "__main__":
+    main()

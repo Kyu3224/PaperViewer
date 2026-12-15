@@ -1,0 +1,4 @@
+PyMuPDF>=1.24
+certifi>=2024.0   # CA bundle for HTTPS citation lookups on python.org builds
+# pyinstaller is only needed to build the standalone .app (see build_app.sh)
+pyinstaller>=6.0

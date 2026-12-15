@@ -1,0 +1,17 @@
+# Local data (your library index, backups, logs)
+library.db
+library.db*
+*.db-journal
+reorg-log.json
+
+# Python / build
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+
+# macOS
+.DS_Store
+._*

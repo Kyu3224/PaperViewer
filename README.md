@@ -1,0 +1,136 @@
+# PaperLibrary
+
+A lightweight, offline, Mendeley/Zotero-style manager for your folder of robotics
+& machine-learning papers. It indexes the PDFs you already have organised in
+category folders, extracts each paper's title/authors/year, and lets you browse,
+search, tag, annotate, and **link papers to each other** — all in a single
+desktop window.
+
+**It never moves, renames, or modifies your PDF files.** Everything (metadata,
+tags, notes, relations) lives in a separate SQLite database
+(`PaperLibrary/library.db`), keyed by each file's path. Re-scanning is safe and
+never overwrites edits you've made by hand.
+
+## What it does
+
+- **Scans** every category folder under the library root and finds all PDFs.
+- **Extracts metadata** per paper, best-effort and offline:
+  - title — from the PDF's embedded title, else the largest-font text on page 1,
+    else a cleaned-up version of the filename;
+  - authors — from embedded metadata or the author line(s) under the title;
+  - year, DOI, venue (arXiv detected), and an abstract snippet.
+- **Browse & sort** — pick a category, **author**, or tag (or "All") on the left;
+  the paper table sorts alphabetically by title by default. Click any column
+  header (Title, Authors, Year, **Cites**, Category) to sort by it.
+- **Browse by author** — the sidebar lists every author (most prolific first);
+  click one to see all of their papers.
+- **Citation counts (online)** — "⬇ Update citations" fetches each paper's
+  citation count from **OpenAlex** (with **Semantic Scholar** as a fallback),
+  matching by DOI or title. Then sort the table by the **Cites** column. Each
+  paper also has a "↻ Fetch" button to update just that one. Works whenever you
+  have internet; it also backfills missing year/DOI/venue when confident.
+- **Most-referenced works** — "📊 Most-referenced" builds an index of the works
+  your papers *cite* (via OpenAlex's reference lists) and ranks them by **how
+  many of your papers cite each one**. Identical references collapse into a
+  single counted row, so you can see which papers your collection leans on most.
+  Click a row to see exactly which of your papers cite it (and jump to them);
+  references that are themselves in your library are flagged ★.
+- **Search** across titles, authors, filenames, and venues as you type.
+- **Edit metadata** in the right-hand panel and **Save** — your corrections stick
+  across rescans.
+- **Tags** — add comma-separated tags; they appear as filters in the sidebar.
+- **Relations** — link any two papers with a typed relationship
+  (`extends`, `cites`, `compares`, `supersedes`, …) and jump between them.
+- **Open PDF** (double-click a row) or **reveal in Finder**.
+
+### A note on citation counts
+
+Google Scholar has no public API and blocks scrapers, so PaperLibrary uses two
+free, key-less scholarly databases instead: **OpenAlex** (`cited_by_count`,
+queried first) and **Semantic Scholar** (`citationCount`, used as a fallback).
+Counts come from these sources and will differ somewhat from Scholar's. A paper
+is only updated when its DOI matches or its title matches a result closely
+enough — otherwise its count is left blank rather than guessed.
+
+The **Most-referenced** index uses OpenAlex's `referenced_works` (the list of
+works each paper cites), deduplicated by OpenAlex id so identical references
+across papers are counted together. OpenAlex's reference coverage is good for
+published papers but partial for some preprints, so a few papers contribute no
+references — the window shows how many of your papers were successfully indexed.
+
+## Run it (from source — easiest)
+
+```bash
+cd PaperLibrary
+./run.command        # or double-click run.command in Finder
+```
+
+The first launch creates a virtual environment, installs PyMuPDF, and offers to
+scan your papers. The library root is auto-detected as the parent of the
+`PaperLibrary/` folder (i.e. your `Research/papers` directory).
+
+You can also run it as a module:
+
+```bash
+.venv/bin/python -m paperlib
+```
+
+## Build a standalone .app (optional)
+
+```bash
+cd PaperLibrary
+./build_app.sh
+```
+
+This produces a self-contained bundle (Python + PyMuPDF + certifi included) that
+needs no install, and copies it to **`~/Applications/PaperLibrary.app`**. Open it
+from there. On first launch it asks you to pick your papers folder and remembers
+the choice, so the app works wherever it lives.
+
+> **Why ~/Applications and not the papers folder?** This `Research/papers`
+> directory is on an iCloud-synced location (Desktop). macOS continuously
+> re-attaches Finder metadata to files there, which invalidates an app's code
+> signature — a signed `.app` simply cannot stay inside an iCloud-synced folder.
+> So the build signs the app in a temp directory and installs it to
+> `~/Applications` (not synced), where the signature stays valid and it
+> double-clicks cleanly. The app stores its database in
+> `~/Library/Application Support/PaperLibrary/` for the same reason.
+>
+> The app is ad-hoc signed (no paid Developer ID). Because you built it locally
+> it has no download-quarantine flag and opens normally; if macOS ever balks,
+> right-click → Open once.
+
+**Tip:** if you don't need a packaged app, just use `run.command` — it runs from
+source directly inside this folder with no signing constraints at all.
+
+## Configuration
+
+| Env var          | Meaning                                             |
+| ---------------- | --------------------------------------------------- |
+| `PAPERLIB_ROOT`  | Folder of category sub-folders to index             |
+| `PAPERLIB_DB`    | Path to the SQLite database file                    |
+
+## Project layout
+
+```
+PaperLibrary/
+├── paperlib/
+│   ├── db.py         # SQLite schema + data access
+│   ├── metadata.py   # PDF title/author/year extraction (heuristic)
+│   ├── scanner.py    # incremental, non-destructive folder sync
+│   ├── enrich.py     # online citation lookup (OpenAlex / Semantic Scholar)
+│   ├── app.py        # tkinter GUI
+│   └── config.py     # root / db path resolution
+├── launcher.py       # entry point (source + PyInstaller)
+├── run.command       # double-click launcher
+├── build_app.sh      # PyInstaller packaging
+└── requirements.txt
+```
+
+## Notes on extraction quality
+
+Metadata extraction is heuristic and offline, so it gets most papers right but
+not all — especially scanned PDFs or unusual title pages. The "metadata: …" line
+under each paper tells you where the data came from (`pdf metadata`,
+`first-page layout`, or `filename`). Anything wrong is one click away from being
+fixed in the editor, and your fix is preserved on future scans.
