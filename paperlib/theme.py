@@ -260,11 +260,14 @@ def enable_first_click(root):
     def real_press(_e):
         state["pending"] = False
 
-    def replay(x, y):
+    def replay(top, x, y):
         if not state["pending"]:
             return
         state["pending"] = False
-        w = root.winfo_containing(x, y)
+        try:
+            w = top.winfo_containing(x, y)
+        except tk.TclError:                     # window closed meanwhile
+            return
         if w is None:
             return
         lx, ly = x - w.winfo_rootx(), y - w.winfo_rooty()
@@ -272,16 +275,18 @@ def enable_first_click(root):
         w.event_generate("<ButtonRelease-1>", x=lx, y=ly, rootx=x, rooty=y)
 
     def activated(e):
-        if e.widget is not root:
+        # every window of the app: main window, Discover, dialogs
+        if not isinstance(e.widget, (tk.Tk, tk.Toplevel)):
             return
         since = _seconds_since_mouse_down()
         if since is None or since > 0.4:        # keyboard (⌘-Tab) or Dock
             return
-        x, y = root.winfo_pointerxy()
+        top = e.widget
+        x, y = top.winfo_pointerxy()
         state["pending"] = True
-        root.after(120, lambda: replay(x, y))
+        top.after(120, lambda: replay(top, x, y))
 
-    root.bind("<Activate>", activated, add="+")
+    root.bind_all("<Activate>", activated, add="+")
     root.bind_all("<ButtonPress-1>", real_press, add="+")
 
 
