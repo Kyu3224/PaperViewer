@@ -108,6 +108,17 @@ across papers are counted together. OpenAlex's reference coverage is good for
 published papers but partial for some preprints, so a few papers contribute no
 references — the window shows how many of your papers were successfully indexed.
 
+## Download the app
+
+Get `PaperLibrary-<version>-macOS-arm64.dmg` from
+[Releases](https://github.com/Kyu3224/PaperViewer/releases/latest), open it and
+drag PaperLibrary to Applications. No Python needed. Apple Silicon Macs only;
+the release notes give the minimum macOS version.
+
+The app is not notarized by Apple, so macOS blocks it the first time: open it
+once, then **System Settings → Privacy & Security → Open Anyway**. On first
+launch it asks for your papers folder (one sub-folder per category).
+
 ## Run it (from source — easiest)
 
 ```bash
@@ -149,6 +160,18 @@ the choice, so the app works wherever it lives.
 > The app is ad-hoc signed (no paid Developer ID). Because you built it locally
 > it has no download-quarantine flag and opens normally; if macOS ever balks,
 > right-click → Open once.
+
+### Publish a release
+
+```bash
+./release.sh            # build release/PaperLibrary-<version>-macOS-<arch>.dmg
+./release.sh --upload   # ...and publish it on GitHub Releases
+```
+
+Bump `__version__`, add a CHANGELOG section, commit, tag `v<version>` and push
+the tag first. `--upload` needs the [GitHub CLI](https://cli.github.com)
+(`brew install gh`, then `gh auth login`) and refuses to publish if the app's
+source differs from the tag.
 
 **Tip:** if you don't need a packaged app, just use `run.command` — it runs from
 source directly inside this folder with no signing constraints at all.

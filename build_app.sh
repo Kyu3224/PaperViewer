@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build PaperLibrary.app and install it to ~/Applications.
+# Build PaperLibrary.app and install it to ~/Applications (or to $DEST).
 # Built and signed outside iCloud: iCloud folders re-add FinderInfo and break the signature.
 set -e
 cd "$(dirname "$0")"
@@ -40,6 +40,13 @@ for key in CFBundleShortVersionString CFBundleVersion; do
     /usr/libexec/PlistBuddy -c "Set :$key $VERSION" "$APP/Contents/Info.plist" 2>/dev/null \
         || /usr/libexec/PlistBuddy -c "Add :$key string $VERSION" "$APP/Contents/Info.plist"
 done
+# Homebrew's Python only runs on the macOS it was built for, or later: say so instead of crashing.
+MINOS=$(find "$APP" -type f \( -name '*.so' -o -name '*.dylib' -o -name Python \) \
+    -exec vtool -show-build {} \; 2>/dev/null | awk '/minos/{print $2}' | sort -V | tail -1)
+if [ -n "$MINOS" ]; then
+    /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MINOS" "$APP/Contents/Info.plist" \
+        2>/dev/null || /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MINOS" "$APP/Contents/Info.plist"
+fi
 # Opt out of App Nap (it delayed the first click after switching back).
 /usr/libexec/PlistBuddy -c "Add :NSAppSleepDisabled bool true" "$APP/Contents/Info.plist" \
     2>/dev/null || /usr/libexec/PlistBuddy -c "Set :NSAppSleepDisabled true" "$APP/Contents/Info.plist"
@@ -50,7 +57,7 @@ codesign --remove-signature "$APP" 2>/dev/null || true
 codesign --force --deep -s - "$APP"
 codesign -v --strict "$APP" && echo "Signature valid."
 
-DEST="$HOME/Applications"
+DEST="${DEST:-$HOME/Applications}"
 mkdir -p "$DEST"
 rm -rf "$DEST/PaperLibrary.app"
 cp -R "$APP" "$DEST/PaperLibrary.app"
@@ -58,5 +65,5 @@ rm -rf "$WORK" "$OUT" build dist PaperLibrary.spec
 
 echo
 echo "Installed: $DEST/PaperLibrary.app (version $VERSION)"
-echo "Open it from ~/Applications (or drag it into the Dock / /Applications)."
+echo "Open it from there (or drag it into the Dock / /Applications)."
 echo "On first launch it will ask you to pick your papers folder."
