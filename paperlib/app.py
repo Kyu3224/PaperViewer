@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
-from . import filedrop, links, organize
+from . import categories, filedrop, labs, links, organize
 from .nextview import NextView
 from .sortview import SortView
 from .reader import ReaderView
@@ -20,7 +20,7 @@ from .home import HomeView
 from .trash import move_to_trash
 from . import __version__
 from .theme import RoundButton, Sidebar
-from .db import RELATION_KINDS
+from .db import MAX_ALSO, RELATION_KINDS
 
 ALL = "__ALL__"
 
@@ -204,7 +204,7 @@ class App(ttk.Frame):
                     "authors": ("AUTHORS", 150),
                     "year": ("YEAR", 52), "cites": ("CITES", 58),
                     "page": ("PAGE", 46), "code": ("CODE", 48),
-                    "category": ("CATEGORY", 110)}
+                    "category": ("CATEGORIES", 210)}
         self._sort_state = {}
         centred = ("year", "cites", "loc", "fav", "page", "code")
         for c, (label, w) in headings.items():
@@ -254,7 +254,7 @@ class App(ttk.Frame):
         over = sum(widths.values()) - t.winfo_width()
         if over <= 0 or t.winfo_width() < 50:
             return
-        for c, least in (("authors", 90), ("title", 140), ("category", 70)):
+        for c, least in (("authors", 90), ("title", 140), ("category", 90)):
             cut = min(over, max(0, widths[c] - least))
             if cut:
                 t.column(c, width=widths[c] - cut)
@@ -287,7 +287,8 @@ class App(ttk.Frame):
     # Sections of the detail panel, in display order: (key, menu label).
     DETAIL_SECTIONS = [("title", "Title"), ("authors", "Authors"),
                        ("yearvenue", "Year / Venue"), ("doi", "DOI"),
-                       ("links", "Project page / GitHub"), ("tags", "Tags"),
+                       ("links", "Project page / GitHub"), ("cats", "Categories"),
+                       ("tags", "Tags"),
                        ("cites", "Citations"), ("notes", "Notes"),
                        ("related", "Related papers")]
 
@@ -378,6 +379,15 @@ class App(ttk.Frame):
             self.d_links[kind] = self._field(box, label)
             if kind == "page":
                 self.d_links[kind].pack(pady=(0, 12))
+        box = section("cats")
+        hdr = ttk.Frame(box, style="Panel.TFrame"); hdr.pack(fill="x")
+        ttk.Label(hdr, text="CATEGORIES", style="Section.TLabel").pack(side="left")
+        RoundButton(hdr, "Edit…", bg=self.P["panel"], height=24, padx=9, font=theme.F["small"],
+                    command=lambda: self.current_id and CategoriesDialog(self, self.current_id)
+                    ).pack(side="right")
+        self.d_cats = ttk.Label(box, text="", style="Panel.TLabel", wraplength=280,
+                                justify="left")
+        self.d_cats.pack(anchor="w", fill="x")
         self.d_tags = self._field(section("tags"), "Tags (comma-separated)")
 
         # citations
@@ -544,6 +554,8 @@ class App(ttk.Frame):
         settings.add_command(label="Change Papers Folder…", command=self.change_folder)
         settings.add_command(label="Sort Loose PDFs into Categories…", command=self.sort_loose)
         settings.add_command(label="Undo Last Sort…", command=self.undo_sort)
+        settings.add_command(label="Category Descriptions…",
+                             command=lambda: CategoryInfoDialog(self))
         settings.add_separator()
         settings.add_command(label="OpenAlex API key…", command=self.set_openalex_key)
         settings.add_separator()
@@ -681,15 +693,16 @@ class App(ttk.Frame):
                     ("::tabs", [("cat", "Categories"), ("tag", "Tags"), ("auth", "Authors")],
                      tab)]
         if tab == "tag":
-            tags = self.lib.all_tags()
-            sections.append(("Tags", [(f"tag::{n}", "#", n.replace("Lab: ", ""), c)
+            tags = sorted(self.lib.all_tags(), key=lambda x: -x[1])
+            sections.append(("Tags…", [(f"tag::{n}", "#", n.replace("Lab: ", ""), c)
                                       for n, c in tags] or [("none", "", "No tags yet", None)]))
         elif tab == "auth":
             authors = self.lib.all_authors(order="count")[:400]
             sections.append(("Authors…", [(f"auth::{n}", "●", n, c) for n, c in authors]))
         else:
             sections.append(("Categories", [(f"cat::{n}", "≡", n.replace("_", " "), c)
-                                            for n, c in self.lib.categories()]))
+                                            for n, c in sorted(self.lib.categories(),
+                                                               key=lambda x: -x[1])]))
         self.side.set_items(sections)
         if self.side.selected is None:
             self.side.select("all")
@@ -777,7 +790,8 @@ class App(ttk.Frame):
                                      LOCAL_MARK[p["_loc"]], title, authors,
                                      p["year"] or "", cites,
                                      *(m if p[f"{k}_url"] else ""
-                                       for k, m in self.LINK_MARK.items()), p["category"]),
+                                       for k, m in self.LINK_MARK.items()),
+                                     categories_text(p["categories"])),
                              tags=tags)
 
     def _sort_by(self, col):
@@ -803,7 +817,7 @@ class App(ttk.Frame):
                 if c is None:
                     return -1 if reverse else float("inf")
                 return c
-            return p["category"].lower()
+            return [c.lower() for c in p["categories"]]
 
         self.papers.sort(key=key, reverse=reverse)
         self._populate_tree()
@@ -913,6 +927,7 @@ class App(ttk.Frame):
         for e in (self.d_title, self.d_authors, self.d_year, self.d_venue, self.d_doi,
                   self.d_tags):
             self._set_entry(e, "")
+        self.d_cats.configure(text="")
         self._show_links(None)
         self.d_notes.delete("1.0", "end")
         self.rel_list.delete(0, "end")
@@ -943,6 +958,7 @@ class App(ttk.Frame):
         self._set_entry(self.d_venue, p["venue"] or "")
         self._set_entry(self.d_doi, p["doi"] or "")
         self._set_entry(self.d_tags, ", ".join(p["tags"]))
+        self.d_cats.configure(text=categories_text(p["categories"]))
         self.d_notes.delete("1.0", "end")
         self.d_notes.insert("1.0", p["notes"] or "")
         self.hero_title.configure(text=p["title"] or p["filename"])
@@ -1199,6 +1215,7 @@ class App(ttk.Frame):
         for key, label in (("page_url", "Open Project Page"), ("code_url", "Open GitHub")):
             if paper.get(key):
                 m.add_command(label=label, command=lambda u=paper[key]: links.open_url(u))
+        m.add_command(label="Categories…", command=lambda: CategoriesDialog(self, pid))
         m.add_command(label="Edit Links…", command=lambda: LinksDialog(self, pid))
         m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
                       command=lambda: self.toggle_favorite(pid))
@@ -1720,9 +1737,9 @@ class App(ttk.Frame):
     def set_claude_key(self):
         key = simpledialog.askstring(
             "Claude API key",
-            "Used only to suggest a category when you add a paper.\n"
-            "Sent to Anthropic per paper: its title and abstract, your category names\n"
-            "and a few example titles from each category.\n\n"
+            "Used to suggest categories and lab tags when you add a paper.\n"
+            "Sent to Anthropic per paper: its title, authors, abstract and first-page text,\n"
+            "your category names and descriptions, lab tags and some titles you have.\n\n"
             "Get a key at platform.claude.com (Settings → API keys). The key is stored\n"
             "on this Mac in ~/Library/Application Support/PaperLibrary/config.json.\n"
             "Leave empty to remove.",
@@ -1765,6 +1782,34 @@ class App(ttk.Frame):
         self.load_detail(pid)
         self._apply_detail_visibility()
         self.winfo_toplevel().lift()
+
+
+def categories_text(names):
+    """'Locomotion · RL': the main category first."""
+    return "  ·  ".join(n.replace("_", " ") for n in names)
+
+
+class AlsoPicker(ttk.Frame):
+    """Boxes for the further categories of a paper."""
+
+    def __init__(self, parent, names, width=22):
+        super().__init__(parent)
+        self.vars = [tk.StringVar() for _ in range(MAX_ALSO)]
+        self.boxes = [ttk.Combobox(self, textvariable=v, values=[""] + names, width=width)
+                      for v in self.vars]
+        for b in self.boxes:
+            b.pack(side="left", padx=(0, 8))
+
+    def set_names(self, names):
+        for b in self.boxes:
+            b.config(values=[""] + names)
+
+    def set(self, names):
+        for v, n in zip(self.vars, list(names) + [""] * MAX_ALSO):
+            v.set(n)
+
+    def get(self):
+        return [v.get().strip() for v in self.vars if v.get().strip()]
 
 
 class AddPaperView(ttk.Frame):
@@ -1813,20 +1858,28 @@ class AddPaperView(ttk.Frame):
         self.auth_lbl.grid(row=4, column=1, columnspan=2, sticky="w", pady=(6, 0))
 
         ttk.Label(frm, text="Category").grid(row=5, column=0, sticky="w", pady=(10, 0))
-        cats = [c for c, _ in app.lib.categories()]
+        cats = app.lib.category_names()
         self.cat_box = ttk.Combobox(frm, textvariable=self.cat_var, values=cats, width=30)
         self.cat_box.grid(row=5, column=1, sticky="w", pady=(10, 0))
         ttk.Label(frm, text="(pick, or type a new folder name)", style="Detail.TLabel"
                   ).grid(row=5, column=2, sticky="w", pady=(10, 0))
         self.sugg_frame = ttk.Frame(frm)
         self.sugg_frame.grid(row=6, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(frm, text="Also in").grid(row=7, column=0, sticky="w", pady=(10, 0))
+        self.also = AlsoPicker(frm, cats)
+        self.also.grid(row=7, column=1, columnspan=2, sticky="w", pady=(10, 0))
 
-        ttk.Label(frm, text="File name").grid(row=7, column=0, sticky="w", pady=(10, 0))
+        self.tags_var = tk.StringVar()
+        ttk.Label(frm, text="Tags").grid(row=8, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(frm, textvariable=self.tags_var, width=70).grid(
+            row=8, column=1, columnspan=2, sticky="we", pady=(10, 0))
+
+        ttk.Label(frm, text="File name").grid(row=9, column=0, sticky="w", pady=(10, 0))
         ttk.Entry(frm, textvariable=self.file_var, width=70).grid(
-            row=7, column=1, columnspan=2, sticky="we", pady=(10, 0))
+            row=9, column=1, columnspan=2, sticky="we", pady=(10, 0))
 
         btns = ttk.Frame(frm)
-        btns.grid(row=8, column=0, columnspan=3, sticky="w", pady=(18, 0))
+        btns.grid(row=10, column=0, columnspan=3, sticky="w", pady=(18, 0))
         self.save_btn = ttk.Button(btns, text="Save to library", command=self._save,
                                    state="disabled", style="Accent.TButton")
         self.save_btn.pack(side="left")
@@ -1957,6 +2010,30 @@ class AddPaperView(ttk.Frame):
         threading.Thread(target=run, daemon=True).start()
         return job
 
+    def _typed_tags(self):
+        return [t.strip() for t in self.tags_var.get().split(",") if t.strip()]
+
+    def _find_labs(self, p):
+        """Fill in where the paper comes from, unless the user typed tags meanwhile."""
+        known = [t for t, _ in self.app.lib.all_tags()]
+        box = queue.Queue()
+
+        def run():
+            try:
+                box.put(labs.suggest(known, p.title, p.authors, p.first_page))
+            except Exception:                     # tags are a bonus: never block adding the paper
+                box.put([])
+
+        def wait():
+            if not self.winfo_exists() or self.pending is not p:
+                return
+            if box.empty():
+                self.after(150, wait)
+            elif not self._typed_tags():
+                self.tags_var.set(", ".join(box.get()))
+        threading.Thread(target=run, daemon=True).start()
+        self.after(150, wait)
+
     def _await_claude(self, p, job):
         if not self.winfo_exists() or self.pending is not p:
             return
@@ -1987,6 +2064,8 @@ class AddPaperView(ttk.Frame):
             p.confident = True
             self.cat_var.set(p.category)
             p.auto_category = p.category
+            if not self.also.get():
+                self.also.set(cl.get("also") or [])
         self._render_suggestions(p)
 
     def _show_meta(self, p):
@@ -2021,9 +2100,14 @@ class AddPaperView(ttk.Frame):
         cl = getattr(p, "claude", None)
         if cl and cl.get("category") and not p.reviewed:
             p.category = cl["category"]           # Claude's pick wins
+            p.also = cl.get("also") or []
             p.confident = True
         p.auto_category = p.category
         self.cat_var.set(p.category)
+        self.also.set(p.also)
+        self.tags_var.set(", ".join(p.tags))
+        if self.MODE == "url" and claude_suggest.enabled():
+            self._find_labs(p)
         self._render_suggestions(p)
         self.save_btn.config(state="normal")
 
@@ -2073,6 +2157,8 @@ class AddPaperView(ttk.Frame):
                 pick = cl["category"]
                 if cl.get("new_name"):
                     pick += f"; or a new category {cl['new_name']}"
+            if cl.get("also"):
+                pick += f"; also {categories_text(cl['also'])}"
             msg += (f"\n✦ {cl.get('via', 'Claude')} ({cl.get('confidence', '?')} fit): "
                     f"{pick}. {cl.get('reason', '')}")
         elif getattr(p, "claude_error", None):
@@ -2113,6 +2199,8 @@ class AddPaperView(ttk.Frame):
             return
         p.title = self.title_var.get().strip() or p.title
         p.category = self.cat_var.get().strip()
+        p.also = self.also.get()
+        p.tags = self._typed_tags()
         p.filename = self.file_var.get().strip() or p.filename
         try:
             pid = importer.commit(p, self.app.lib)
@@ -2342,6 +2430,8 @@ class AddFileView(AddPaperView):
         if p:
             p.title = self.title_var.get().strip() or p.title
             p.category = self.cat_var.get().strip()
+            p.also = self.also.get()
+            p.tags = self._typed_tags()
             p.filename = self.file_var.get().strip() or p.filename
             p.reviewed = True
             self._row(self.current)
@@ -2352,8 +2442,9 @@ class AddFileView(AddPaperView):
             self._show(item["pending"])
             return
         self.pending = None
-        for v in (self.title_var, self.cat_var, self.file_var):
+        for v in (self.title_var, self.cat_var, self.tags_var, self.file_var):
             v.set("")
+        self.also.set([])
         self.auth_lbl.config(text="")
         for w in self.sugg_frame.winfo_children():
             w.destroy()
@@ -2412,7 +2503,9 @@ class AddFileView(AddPaperView):
         app.refresh_sidebar()
         app.update_status()
         app.fill_links()
-        self.cat_box.config(values=[c for c, _ in app.lib.categories()])
+        names = app.lib.category_names()
+        self.cat_box.config(values=names)
+        self.also.set_names(names)
         if self._last_saved and all(i["state"] == "saved" for i in self.items):
             pid = self._last_saved
             app.close_add_view(go_back=False)
@@ -3053,6 +3146,98 @@ class LinksDialog(tk.Toplevel):
         self.app.lib.set_links_by_hand(self.pid, urls["page"], urls["code"])
         self.app._links_found(self.pid)
         self.destroy()
+
+
+class CategoriesDialog(tk.Toplevel):
+    """The main category (the folder of the PDF) and the further ones of a paper."""
+
+    def __init__(self, app, pid):
+        super().__init__(app)
+        self.app, self.pid = app, pid
+        p = app.lib.get_paper(pid)
+        names = app.lib.category_names()
+        self.title("Categories")
+        self.transient(app.winfo_toplevel())
+        frm = ttk.Frame(self, padding=16); frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=(p["title"] or p["filename"])[:90], style="Sub.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.main = tk.StringVar(value=p["category"])
+        ttk.Label(frm, text="Main").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=self.main, values=names, width=30).grid(
+            row=1, column=1, sticky="w", padx=(10, 0), pady=4)
+        ttk.Label(frm, text="Also in").grid(row=2, column=0, sticky="w", pady=4)
+        self.also = AlsoPicker(frm, names)
+        self.also.set(p["also"])
+        self.also.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=4)
+        self.note = tk.StringVar(value="Pick, or type a new name. Changing the main category moves "
+                                       "the PDF to that folder; notes and tags stay.")
+        ttk.Label(frm, textvariable=self.note, style="Detail.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 10))
+        btns = ttk.Frame(frm); btns.grid(row=4, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save", command=self._save, style="Accent.TButton").pack(side="left")
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self._save())
+
+    def _save(self):
+        app = self.app
+        try:
+            categories.set_categories(app.lib, self.pid, self.main.get(), self.also.get())
+        except (importer.ImportError_, OSError) as e:
+            self.note.set(f"⚠ {e}")
+            return
+        self.destroy()
+        app.refresh_sidebar()
+        app.reload_list(select_id=self.pid)
+        if app.current_id == self.pid:
+            app.load_detail(self.pid)
+        app.status_var.set("Categories saved.")
+
+
+class CategoryInfoDialog(tk.Toplevel):
+    """What belongs in each category, one 'Name: description' per line; Claude files by it."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Category Descriptions")
+        self.geometry("820x560")
+        self.transient(app.winfo_toplevel())
+        frm = ttk.Frame(self, padding=16); frm.pack(fill="both", expand=True)
+        self.note = tk.StringVar(value="One category per line, as Name: what belongs there. Claude "
+                                       "chooses categories for new papers by these descriptions.")
+        ttk.Label(frm, textvariable=self.note, style="Detail.TLabel").pack(anchor="w", pady=(0, 8))
+        btns = ttk.Frame(frm); btns.pack(side="bottom", anchor="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save", command=self._save, style="Accent.TButton").pack(side="left")
+        self.text = tk.Text(frm, wrap="word", padx=8, pady=6, spacing3=6, undo=True)
+        sb = ttk.Scrollbar(frm, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        info = app.lib.category_info()
+        self.text.insert("1.0", "\n".join(f"{n}: {info.get(n, '')}"
+                                          for n in app.lib.category_names()))
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _save(self):
+        info = {}
+        for line in self.text.get("1.0", "end").splitlines():
+            if not line.strip():
+                continue
+            name, colon, about = line.partition(":")
+            try:
+                name = importer.safe_category("_".join(name.split()))
+            except importer.ImportError_:
+                colon = ""
+            if not colon:
+                self.note.set(f"⚠ Not in the form Name: description — {line.strip()[:60]}")
+                return
+            if about.strip():
+                info[name] = about.strip()
+        self.app.lib.set_category_info(info)
+        self.destroy()
+        self.app.status_var.set("Category descriptions saved.")
 
 
 class RelationDialog(tk.Toplevel):

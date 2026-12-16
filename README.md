@@ -53,7 +53,14 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
 - **Search** across titles, authors, filenames, and venues as you type.
 - **Edit metadata** in the right-hand panel and **Save** — your corrections stick
   across rescans.
+- **Categories** — each paper has a main category (its folder) and up to two
+  further ones (stored in the database only); the sidebar shows it under each.
+  Right-click → **Categories…** changes them; a new main category moves the PDF
+  and keeps its notes and tags. Settings → **Category Descriptions…** says what
+  belongs in each category, which Claude files new papers by.
 - **Tags** — add comma-separated tags; they appear as filters in the sidebar.
+  New papers get a tag for the lab, university or company they come from
+  ("Lab: ETH RSL"), which Claude reads off the first page.
 - **Relations** — link any two papers with a typed relationship
   (`extends`, `cites`, `compares`, `supersedes`, …) and jump between them.
 - **Open PDF** (double-click a row) or **reveal in Finder**. If iCloud has
@@ -74,8 +81,8 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
   and save it, or press **Save all ready**. The files are *copied* into the
   library; the originals are left alone. Drag and drop needs
   `pyobjc-framework-Quartz`; without it, use the file chooser. Sent to Claude
-  per paper: title, abstract, the text of the first two pages, your category
-  names and example titles (off when "Ask Claude…" is off in Settings).
+  per paper: title, authors, abstract, the text of the first two pages, your
+  category names and descriptions, lab tags and example titles (off when "Ask Claude…" is off in Settings).
 - **✨ Discover** — recent papers from researchers and groups you follow
   (ETH RSL, KAIST, MIT, Berkeley, Stanford, CMU, NVIDIA GEAR, … seeded on first
   use; add or pause anyone, or follow the authors you read most from
@@ -203,6 +210,8 @@ PaperLibrary/
 │   ├── metadata.py   # PDF title/author/year extraction (heuristic)
 │   ├── scanner.py    # incremental, non-destructive folder sync
 │   ├── enrich.py     # online citation lookup (OpenAlex / Semantic Scholar)
+│   ├── labs.py       # tags for the lab / institution a paper comes from
+│   ├── categories.py # change the main and further categories of a paper
 │   ├── importer.py   # add from URL / file: identify, suggest a category, file it
 │   ├── filedrop.py   # Finder drag and drop (AppKit)
 │   ├── links.py      # project page / GitHub links (PDF, Hugging Face Papers)
@@ -229,8 +238,9 @@ If Claude Code is installed (`claude` on this Mac), the app asks it headlessly
 signed in with: no API key needed. Otherwise set Settings → **Claude API key**.
 Toggle with Settings → **Ask Claude for category suggestions**. Claude picks an
 existing category or proposes a new one, with a one-line reason; the built-in
-suggestion is used if Claude is unavailable. Sent per paper: its title and
-abstract, your category names and a few example titles from each category.
+suggestion is used if Claude is unavailable. Sent per paper: its title, authors,
+abstract and first-page text, your category names and descriptions, your lab
+tags, and titles of papers you have (a few per category and the most similar).
 
 ### Reader with Claude
 

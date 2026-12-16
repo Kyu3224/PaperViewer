@@ -53,6 +53,20 @@ CREATE TABLE IF NOT EXISTS paper_tags (
     PRIMARY KEY (paper_id, tag_id)
 );
 
+-- Further categories of a paper. papers.category (the folder the PDF is in) is the main one.
+CREATE TABLE IF NOT EXISTS paper_categories (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL COLLATE NOCASE,
+    ord      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (paper_id, name)
+);
+
+-- What belongs in a category; Claude files papers by this.
+CREATE TABLE IF NOT EXISTS category_info (
+    name  TEXT PRIMARY KEY COLLATE NOCASE,
+    about TEXT NOT NULL
+);
+
 -- Directed relationship between two papers (e.g. A "extends"/"cites" B).
 CREATE TABLE IF NOT EXISTS relations (
     id     INTEGER PRIMARY KEY,
@@ -111,6 +125,7 @@ def _json_or(v, default):
         return default
 
 
+MAX_ALSO = 2                            # further categories per paper, besides the main one
 RELATION_KINDS = ["related", "extends", "cites", "cited-by", "compares", "supersedes"]
 
 
@@ -288,12 +303,60 @@ class Library:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO paper_tags(paper_id, tag_id) VALUES(?,?)",
                     (paper_id, tid))
+        self.prune_unused_tags()
+
+    def prune_unused_tags(self):
+        self.conn.execute("DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM paper_tags)")
 
     def get_tags(self, paper_id):
         rows = self.conn.execute(
             """SELECT t.name FROM tags t JOIN paper_tags pt ON pt.tag_id=t.id
                WHERE pt.paper_id=? ORDER BY t.name""", (paper_id,)).fetchall()
         return [r["name"] for r in rows]
+
+    # ---- categories ---------------------------------------------------
+    def set_also(self, paper_id, names):
+        """Set the further categories of a paper (at most MAX_ALSO, never its main one)."""
+        row = self.conn.execute("SELECT category FROM papers WHERE id=?", (paper_id,)).fetchone()
+        seen, keep = {row["category"].lower()} if row else set(), []
+        for name in names:
+            name = self.category_name(name)
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                keep.append(name)
+        self.conn.execute("DELETE FROM paper_categories WHERE paper_id=?", (paper_id,))
+        self.conn.executemany(
+            "INSERT INTO paper_categories(paper_id, name, ord) VALUES(?,?,?)",
+            [(paper_id, n, i) for i, n in enumerate(keep[:MAX_ALSO])])
+
+    def get_also(self, paper_id):
+        rows = self.conn.execute(
+            """SELECT c.name FROM paper_categories c JOIN papers p ON p.id=c.paper_id
+               WHERE c.paper_id=? AND c.name<>p.category ORDER BY c.ord""", (paper_id,)).fetchall()
+        return [r["name"] for r in rows]
+
+    def category_name(self, name):
+        """`name` spelled like the existing category it equals, ignoring case and spaces."""
+        name = "_".join((name or "").split())
+        return next((c for c in self.category_names() if c.lower() == name.lower()), name)
+
+    def category_names(self):
+        """Every category in use or described, also the ones without a paper."""
+        names = {}
+        for n in [c for c, _ in self.categories()] + list(self.category_info()):
+            names.setdefault(n.lower(), n)
+        return sorted(names.values(), key=str.lower)
+
+    def category_info(self):
+        return {r["name"]: r["about"] for r in self.conn.execute(
+            "SELECT name, about FROM category_info ORDER BY name")}
+
+    def set_category_info(self, info):
+        """Replace all descriptions with {name: about}."""
+        self.conn.execute("DELETE FROM category_info")
+        self.conn.executemany("INSERT OR REPLACE INTO category_info(name, about) VALUES(?,?)",
+                              [(n, a) for n, a in info.items() if n and a])
+        self.conn.commit()
 
     def all_tags(self):
         rows = self.conn.execute(
@@ -475,9 +538,14 @@ class Library:
 
     # ---- queries for the UI ------------------------------------------
     def categories(self):
+        """[(name, papers)]; a paper counts in each of its categories."""
         rows = self.conn.execute(
-            """SELECT category, COUNT(*) n FROM papers
-               WHERE missing=0 GROUP BY category ORDER BY category COLLATE NOCASE"""
+            """SELECT category, COUNT(DISTINCT id) n FROM (
+                   SELECT id, category FROM papers WHERE missing=0
+                   UNION ALL
+                   SELECT p.id, c.name FROM paper_categories c JOIN papers p ON p.id=c.paper_id
+                   WHERE p.missing=0)
+               GROUP BY category COLLATE NOCASE ORDER BY category COLLATE NOCASE"""
         ).fetchall()
         return [(r["category"], r["n"]) for r in rows]
 
@@ -490,8 +558,9 @@ class Library:
         if not include_missing:
             sql.append("AND missing=0")
         if category and category != "__ALL__":
-            sql.append("AND category=?")
-            args.append(category)
+            sql.append("AND (category=? OR id IN "
+                       "(SELECT paper_id FROM paper_categories WHERE name=?))")
+            args += [category, category]
         if author:
             sql.append("""AND id IN (SELECT pa.paper_id FROM paper_authors pa
                           JOIN authors a ON a.id=pa.author_id WHERE a.name=?)""")
@@ -517,6 +586,7 @@ class Library:
         self.conn.execute("DELETE FROM papers WHERE id=?", (paper_id,))
         self.conn.execute("DELETE FROM authors WHERE id NOT IN "
                           "(SELECT DISTINCT author_id FROM paper_authors)")
+        self.prune_unused_tags()
         self.conn.commit()
 
     def set_favorite(self, paper_id, on):
@@ -560,6 +630,8 @@ class Library:
         p = dict(r)
         p["authors"] = self.get_authors(r["id"])
         p["tags"] = self.get_tags(r["id"])
+        p["also"] = self.get_also(r["id"])
+        p["categories"] = [r["category"]] + p["also"]
         p["abspath"] = os.path.join(self.root, r["relpath"])
         return p
 
@@ -596,6 +668,6 @@ class Library:
             "papers": c("SELECT COUNT(*) n FROM papers WHERE missing=0").fetchone()["n"],
             "missing": c("SELECT COUNT(*) n FROM papers WHERE missing=1").fetchone()["n"],
             "authors": c("SELECT COUNT(*) n FROM authors").fetchone()["n"],
-            "categories": c("SELECT COUNT(DISTINCT category) n FROM papers WHERE missing=0").fetchone()["n"],
+            "categories": len(self.categories()),
             "relations": c("SELECT COUNT(*) n FROM relations").fetchone()["n"],
         }

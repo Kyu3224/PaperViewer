@@ -1,4 +1,4 @@
-"""Ask Claude which category (folder) a new paper belongs in."""
+"""Ask Claude which categories a new paper belongs in (the main one is its folder)."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from . import config
+from .db import MAX_ALSO
 
 MODEL = "claude-opus-5-5"
 EXAMPLES_PER_CATEGORY = 6
@@ -20,9 +21,10 @@ SCHEMA = {
         "existing_fit": {"type": "string", "enum": ["good", "partial", "poor"]},
         "new_category": {"type": "string"},
         "recommend": {"type": "string", "enum": ["existing", "new"]},
+        "also": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
     },
-    "required": ["existing", "existing_fit", "new_category", "recommend", "reason"],
+    "required": ["existing", "existing_fit", "new_category", "recommend", "also", "reason"],
     "additionalProperties": False,
 }
 
@@ -53,9 +55,20 @@ exactly as they appear in that text. Don't guess: use "" (or 0 for year) for \
 anything not in the text. Ignore running headers, page numbers, affiliations \
 and email addresses."""
 
-SYSTEM = """You file research papers into the folders of one person's paper \
-library (robotics and machine learning). Each folder is listed with a few of \
-the papers already in it, which show what the folder is really used for.
+RULES = f"""The main category is the paper's core contribution: where its owner would look for \
+it first. "also" lists up to {MAX_ALSO} further categories. Add one only if it is a central part of the \
+contribution, or if somebody browsing that category would expect to find this paper there. \
+Using, mentioning or testing something is not enough: PPO as the optimiser is not "RL", a \
+hardware experiment is not "Sim2Real". Many papers need no further category; leave the list \
+empty rather than fill it. Where a category has a description, the description decides, not \
+the papers that happen to be in it."""
+
+SYSTEM = """You file research papers into the folders (categories) of one person's paper \
+library (robotics and machine learning). Each folder is listed with what belongs in it, if its \
+owner described it, and a few of the papers already in it. The papers most similar to the new \
+one are listed with their categories; they may help, but can be filed wrongly.
+
+""" + RULES + """
 
 Answer with:
 - "existing": the existing folder this paper fits best, written exactly as \
@@ -65,6 +78,7 @@ suit this paper better, in the same style as the existing names (short, \
 Title_Case words joined with underscores, e.g. "World_Model"), not a copy of \
 an existing name. Use "" when the existing folder fits well.
 - "recommend": "new" if the new folder is the better home, else "existing".
+- "also": the further categories, existing ones only, written exactly as listed.
 - "reason": one short sentence a busy researcher can scan."""
 
 
@@ -141,13 +155,27 @@ def _library_outline(lib):
         by_cat.setdefault(cat, []).append(title)
     rng = random.Random(0)                       # stable sample -> stable prompt
     lines = []
-    for cat in sorted(by_cat, key=str.lower):
-        titles = by_cat[cat]
+    about = {c.lower(): a for c, a in lib.category_info().items()}
+    names = lib.category_names()
+    for cat in names:
+        titles = by_cat.get(cat, [])
         sample = titles if len(titles) <= EXAMPLES_PER_CATEGORY else \
             rng.sample(titles, EXAMPLES_PER_CATEGORY)
         lines.append(f"## {cat}  ({len(titles)} papers)")
+        if cat.lower() in about:
+            lines.append(f"What belongs here: {about[cat.lower()]}")
         lines += [f"- {t}" for t in sample]
-    return "\n".join(lines), set(by_cat)
+    return "\n".join(lines), set(names)
+
+
+def _clean_also(names, existing, main):
+    """Existing categories only, in their own spelling, without the main one."""
+    known, out = {c.lower(): c for c in existing}, []
+    for n in names or []:
+        c = known.get(str(n).strip().lower())
+        if c and c not in out and c.lower() != (main or "").lower():
+            out.append(c)
+    return out[:MAX_ALSO]
 
 
 def _finish(out, existing):
@@ -166,6 +194,7 @@ def _finish(out, existing):
     out.update(existing=ex if find(ex) else "", new_name=new,
                category=new if pick_new else (find(ex) or new),
                is_new=pick_new or not find(ex),
+               also=_clean_also(out.get("also"), existing, new if pick_new else find(ex)),
                confidence={"good": "high", "partial": "medium", "poor": "low"}.get(fit, "medium"))
     return out
 
@@ -218,10 +247,15 @@ def _clean_meta(m):
 
 
 def suggest(lib, title, abstract=None, page_text=None):
-    """Returns dict(category, is_new, confidence, reason, via[, metadata])."""
+    """Returns dict(category, also, is_new, confidence, reason, via[, metadata])."""
+    from .importer import similar_papers
     outline, existing = _library_outline(lib)
     paper = f"Title: {title}\n\nAbstract: {(abstract or '(not available)')[:4000]}"
-    prompt = f"<folders>\n{outline}\n</folders>\n\n<paper>\n{paper}\n</paper>"
+    prompt = f"<folders>\n{outline}\n</folders>\n\n"
+    near = "\n".join(f"- {t}  [{', '.join(cats)}]" for t, cats in similar_papers(lib, title, abstract))
+    if near:
+        prompt += f"<similar_papers>\n{near}\n</similar_papers>\n\n"
+    prompt += f"<paper>\n{paper}\n</paper>"
     schema, system = SCHEMA, SYSTEM
     if page_text:
         prompt += f"\n\n<first_page_text>\n{page_text[:6000]}\n</first_page_text>"

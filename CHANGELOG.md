@@ -4,6 +4,20 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## Unreleased
+
+- **Several categories per paper**: a main one (the folder the PDF is in) and up
+  to two further ones. The sidebar lists a paper under each of them. Change them
+  with right-click → Categories… or in Details; a new main category moves the
+  PDF and keeps its notes, tags and links.
+- The sidebar lists the categories and tags with the most papers first.
+- **Better category suggestions**: describe what belongs in each category under
+  Settings → Category Descriptions…; Claude files new papers by that, also looks
+  at the most similar papers you have, and suggests further categories.
+- **Where papers come from**: when you add a paper, Claude reads the affiliations
+  and fills in a tag such as "Lab: ETH RSL"; you can change it before saving.
+  Tags without a paper disappear.
+
 ## 1.3.0 — 2026-12-16
 
 - **Change the papers folder**: Settings → Change Papers Folder…. Every folder

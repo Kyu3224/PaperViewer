@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -12,7 +13,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from . import claude_suggest, enrich, metadata
+from . import claude_suggest, enrich, labs, metadata
 
 MAX_BYTES = 200 * 1024 * 1024     # refuse anything bigger than 200 MB
 TIMEOUT = 60
@@ -40,6 +41,9 @@ class Pending:
     meta_source: str = ""
     suggestions: list = field(default_factory=list)   # [(category, score)]
     category: str = ""
+    also: list = field(default_factory=list)            # further categories
+    tags: list = field(default_factory=list)
+    first_page: str = ""                                # for the lab tags
     confident: bool = True       # False: suggestion is a guess, user must pick
     filename: str = ""
     duplicate: dict = None                              # existing paper, if any
@@ -164,6 +168,7 @@ class _Index:
         self.n = len(tfs)
         self.idf = {t: math.log((self.n + 1) / (c + 1)) + 1 for t, c in df.items()}
         self.docs = [(cat, self.vec(tf)) for cat, tf in tfs]
+        self.papers = [(r["id"], r["title"]) for r in rows if r["id"] != exclude_id]
         # one centroid per category (what the folder is "about" as a whole)
         acc = defaultdict(lambda: defaultdict(float))
         for cat, v in self.docs:
@@ -211,6 +216,15 @@ def suggest_categories(lib, title, abstract=None, k=10, exclude_id=None):
     for cat, v in cs.items():
         score[cat] += 0.5 * max(v, 0) ** 3 / tot
     return sorted(((c, v) for c, v in score.items() if v > 0.005), key=lambda x: -x[1])
+
+
+def similar_papers(lib, title, abstract=None, k=6):
+    """The library's papers closest to this one: [(title, [main category, also, …])]."""
+    idx = _Index(lib)
+    q = idx.query(title, abstract)
+    near = sorted(((sum(w * d.get(t, 0.0) for t, w in q.items()), pid, ttl, cat)
+                   for (cat, d), (pid, ttl) in zip(idx.docs, idx.papers) if ttl), reverse=True)[:k]
+    return [(ttl, [cat] + lib.get_also(pid)) for s, pid, ttl, cat in near if s > 0.02]
 
 
 def library_similarity(lib, titles, k=5):
@@ -296,18 +310,35 @@ def from_file(src, lib, progress=None, online=True, ask_claude=True):
     try:
         if ask_claude:
             say("Claude is reading…")
+            known = [t for t, _ in lib.all_tags()]
+            lab_job = _in_background(labs.suggest, known, p.title, p.authors, p.first_page)
             try:
                 p.claude = claude_suggest.suggest(lib, p.title, p.abstract, p.first_text or None)
             except claude_suggest.ClaudeUnavailable as e:
                 p.claude_error = str(e)
             except Exception as e:                # never block adding the paper
                 p.claude_error = f"{type(e).__name__}: {e}"
+            p.tags = lab_job()
         if p.claude:
             _use_claude(p, lib, say, online)
         return p
     except Exception:
         discard_path(path)
         raise
+
+
+def _in_background(fn, *args):
+    """Start fn in a thread; the returned function waits for its result ([] if it failed)."""
+    box = []
+
+    def run():
+        try:
+            box.append(fn(*args))
+        except Exception:                        # tags are a bonus: never block adding the paper
+            pass
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return lambda: (t.join(), box[0] if box else [])[1]
 
 
 def _check_local(src, lib):
@@ -345,6 +376,7 @@ def _use_claude(p, lib, say, online):
         p.duplicate = find_duplicate(lib, p.title, p.doi)
     if p.claude.get("category"):
         p.category, p.confident = p.claude["category"], True
+        p.also = p.claude.get("also") or []
 
 
 def _lookup_online(p, titles):
@@ -377,6 +409,7 @@ def _identify(path, lib, source, say, online=True, abstract_hint=None):
         try:
             import fitz
             with fitz.open(path) as doc:
+                p.first_page = doc[0].get_text() if len(doc) else ""
                 p.first_text = "\n".join(doc[i].get_text() for i in range(min(2, len(doc))))[:6000]
         except Exception:
             pass
@@ -400,7 +433,8 @@ def _identify(path, lib, source, say, online=True, abstract_hint=None):
 
 def commit(p, lib):
     """Move the download to <root>/<category>/<filename> and index it."""
-    category = safe_category(p.category)
+    category = lib.category_name(safe_category(p.category))
+    also = [safe_category(c) for c in p.also if c.strip()]
     filename = make_filename(os.path.splitext(p.filename)[0], p.filename)
     folder = os.path.join(lib.root, category)
     os.makedirs(folder, exist_ok=True)
@@ -418,6 +452,9 @@ def commit(p, lib):
               "abstract": p.abstract, "meta_source": p.meta_source,
               "file_mtime": st.st_mtime, "file_size": st.st_size}
     pid, _ = lib.upsert_paper(relpath, os.path.basename(dest), category, fields, p.authors)
+    lib.set_also(pid, also)
+    if p.tags:
+        lib.set_tags(pid, p.tags)
     if p.citations is not None:
         lib.set_citations(pid, p.citations, p.cite_src, time.time())
     if p.ext_id:
