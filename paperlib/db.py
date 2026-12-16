@@ -132,7 +132,13 @@ class Library:
                           # 1 once the user edits title/authors by hand: online metadata refreshes
                           # then leave those fields alone.
                           ("locked", "INTEGER DEFAULT 0"),
-                          ("favorite", "INTEGER DEFAULT 0")):
+                          ("favorite", "INTEGER DEFAULT 0"),
+                          ("page_url", "TEXT"), ("code_url", "TEXT"),
+                          ("links_src", "TEXT"),       # 'page' / 'code' found online, not in the PDF
+                          ("links_at", "REAL"),        # PDF searched
+                          ("links_online_at", "REAL"),
+                          # 1 once edited by hand: never filled in again
+                          ("links_user", "INTEGER DEFAULT 0")):
             if col not in have:
                 self.conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {decl}")
 
@@ -497,6 +503,31 @@ class Library:
 
     def set_favorite(self, paper_id, on):
         self.conn.execute("UPDATE papers SET favorite=? WHERE id=?", (1 if on else 0, paper_id))
+        self.conn.commit()
+
+    # ---- project page / code links --------------------------------------
+    def papers_for_links(self):
+        rows = self.conn.execute(
+            "SELECT * FROM papers WHERE missing=0 AND COALESCE(links_user,0)=0 "
+            "AND (links_at IS NULL OR links_online_at IS NULL) ORDER BY added_at DESC").fetchall()
+        return [self._row_to_paper(r) for r in rows]
+
+    def set_links(self, paper_id, page, code):
+        self.conn.execute("UPDATE papers SET page_url=?, code_url=?, links_src='', links_at=? "
+                          "WHERE id=? AND COALESCE(links_user,0)=0",
+                          (page, code, time.time(), paper_id))
+        self.conn.commit()
+
+    def set_links_online(self, paper_id, page=None, code=None, src=""):
+        self.conn.execute("UPDATE papers SET page_url=COALESCE(?, page_url), "
+                          "code_url=COALESCE(?, code_url), links_src=?, links_online_at=? "
+                          "WHERE id=? AND COALESCE(links_user,0)=0",
+                          (page, code, src, time.time(), paper_id))
+        self.conn.commit()
+
+    def set_links_by_hand(self, paper_id, page, code):
+        self.conn.execute("UPDATE papers SET page_url=?, code_url=?, links_src='', links_user=1 "
+                          "WHERE id=?", (page or None, code or None, paper_id))
         self.conn.commit()
 
     def favorite_count(self):

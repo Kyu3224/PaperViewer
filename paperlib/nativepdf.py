@@ -34,6 +34,17 @@ def available(widget):
         return False
 
 
+def host_rect(h, content):
+    """The Tk widget `h` as a frame inside the window's content view."""
+    top = h.winfo_toplevel()
+    x = h.winfo_rootx() - top.winfo_rootx()
+    y = h.winfo_rooty() - top.winfo_rooty()
+    w, hh = max(1, h.winfo_width()), max(1, h.winfo_height())
+    if not content.isFlipped():
+        y = content.frame().size.height - y - hh
+    return NSMakeRect(x, y, w, hh)
+
+
 class NativePDF:
     def __init__(self, host, pdf_bytes, bg="#f2f2f4"):
         self.host = host
@@ -58,14 +69,7 @@ class NativePDF:
 
     # ---------------------------------------------------------- geometry
     def _rect(self):
-        h = self.host
-        top = h.winfo_toplevel()
-        x = h.winfo_rootx() - top.winfo_rootx()
-        y = h.winfo_rooty() - top.winfo_rooty()
-        w, hh = max(1, h.winfo_width()), max(1, h.winfo_height())
-        if not self.content.isFlipped():
-            y = self.content.frame().size.height - y - hh
-        return NSMakeRect(x, y, w, hh)
+        return host_rect(self.host, self.content)
 
     def place(self):
         if self._alive:

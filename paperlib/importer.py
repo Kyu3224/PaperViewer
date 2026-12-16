@@ -1,4 +1,4 @@
-"""Add a paper from a URL: download, identify, suggest a category, file it."""
+"""Add a paper from a URL or a local file: identify it, suggest a category, file it."""
 
 import math
 import os
@@ -12,10 +12,11 @@ import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from . import enrich, metadata
+from . import claude_suggest, enrich, metadata
 
 MAX_BYTES = 200 * 1024 * 1024     # refuse anything bigger than 200 MB
 TIMEOUT = 60
+VERIFIED = ("OpenAlex", "Semantic Scholar", "Crossref")   # meta_source of an online match
 _UA = "Mozilla/5.0 (Macintosh) PaperLibrary/1.0"   # some hosts reject bare UAs
 
 
@@ -43,6 +44,9 @@ class Pending:
     filename: str = ""
     duplicate: dict = None                              # existing paper, if any
     first_text: str = ""                                # page 1-2 text (for Claude)
+    claude: dict = None                                 # claude_suggest.suggest() answer
+    claude_error: str = None
+    reviewed: bool = False       # the user has seen (and maybe edited) these fields
 
 
 # --------------------------------------------------------------------------
@@ -271,10 +275,102 @@ def fetch(url, lib, progress=None, online=True, bytes_progress=None, abstract_hi
         if bytes_progress:
             bytes_progress(got, tot)
     path = download(url, progress=on_bytes)
+    return _identify(path, lib, normalize_url(url), say, online, abstract_hint)
+
+
+def from_file(src, lib, progress=None, online=True, ask_claude=True):
+    """Identify a PDF on this Mac; Claude reads its first pages for the metadata and the category.
+    Works on a copy: the original file stays where it is."""
+    say = progress or (lambda *_: None)
+    src = os.path.abspath(os.path.expanduser(src))
+    say("Opening…")
+    _check_local(src, lib)
+    tmpdir = tempfile.mkdtemp(prefix="paperlib_")
+    path = os.path.join(tmpdir, os.path.basename(src))
+    try:
+        shutil.copyfile(src, path)
+    except OSError as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise ImportError_(f"Could not read the file: {e.strerror or e}")
+    p = _identify(path, lib, src, say, online)
+    try:
+        if ask_claude:
+            say("Claude is reading…")
+            try:
+                p.claude = claude_suggest.suggest(lib, p.title, p.abstract, p.first_text or None)
+            except claude_suggest.ClaudeUnavailable as e:
+                p.claude_error = str(e)
+            except Exception as e:                # never block adding the paper
+                p.claude_error = f"{type(e).__name__}: {e}"
+        if p.claude:
+            _use_claude(p, lib, say, online)
+        return p
+    except Exception:
+        discard_path(path)
+        raise
+
+
+def _check_local(src, lib):
+    if not os.path.isfile(src):
+        raise ImportError_("Not a PDF file.")
+    rel = os.path.relpath(os.path.realpath(src), os.path.realpath(lib.root))
+    if not rel.startswith("..") and os.sep in rel and not rel.startswith("PaperLibrary" + os.sep):
+        raise ImportError_(f"Already in your library folder: {rel}")
+    try:
+        if os.path.getsize(src) > MAX_BYTES:
+            raise ImportError_("File is too large (over 200 MB).")
+        with open(src, "rb") as f:
+            if b"%PDF" not in f.read(1024):
+                raise ImportError_("Not a PDF file.")
+    except OSError as e:
+        raise ImportError_(f"Could not read the file: {e.strerror or e}")
+
+
+def _use_claude(p, lib, say, online):
+    """Merge Claude's answer: an online record wins, Claude fills what it lacks."""
+    meta = p.claude.get("metadata")
+    if meta and p.meta_source in VERIFIED:
+        for k in ("authors", "year", "venue", "doi"):
+            if not getattr(p, k):
+                setattr(p, k, meta[k])
+    elif meta:
+        for k in ("title", "authors", "year", "venue", "doi"):
+            setattr(p, k, meta[k] or getattr(p, k))
+        p.meta_source = "Claude (from the PDF)"
+        if online:                       # the right title may match where the guess did not
+            say("Looking up metadata online…")
+            _lookup_online(p, [p.title])
+        p.suggestions = suggest_categories(lib, p.title, p.abstract)
+        p.filename = make_filename(p.title, os.path.basename(p.tmp_path))
+        p.duplicate = find_duplicate(lib, p.title, p.doi)
+    if p.claude.get("category"):
+        p.category, p.confident = p.claude["category"], True
+
+
+def _lookup_online(p, titles):
+    try:
+        hit = enrich.lookup(titles, p.year, p.doi,
+                            accept=lambda a: metadata.authors_on_page(p.tmp_path, a),
+                            deadline=12)
+    except enrich.NetworkError:
+        hit = None
+    if hit:
+        p.title = hit.get("title") or p.title
+        p.authors = hit.get("authors") or p.authors
+        p.year = hit.get("year") or p.year
+        p.venue = hit.get("venue") or p.venue
+        p.doi = hit.get("doi") or p.doi
+        p.citations, p.cite_src = hit.get("citations"), hit.get("src")
+        p.ext_id = hit.get("ext_id")
+        p.meta_source = hit["src"]
+
+
+def _identify(path, lib, source, say, online=True, abstract_hint=None):
+    """Read the PDF in its private temp dir, look it up online, rank categories."""
     try:
         say("Reading PDF…")
         fields, authors = metadata.extract(path)
-        p = Pending(url=normalize_url(url), tmp_path=path,
+        p = Pending(url=source, tmp_path=path,
                     title=fields["title"], authors=authors, year=fields.get("year"),
                     venue=fields.get("venue"), doi=fields.get("doi"),
                     abstract=fields.get("abstract"), meta_source=fields["meta_source"])
@@ -286,23 +382,7 @@ def fetch(url, lib, progress=None, online=True, bytes_progress=None, abstract_hi
             pass
         if online:
             say("Looking up metadata online…")
-            try:
-                hit = enrich.lookup(
-                    [p.title, metadata.filename_query(os.path.basename(path))],
-                    p.year, p.doi,
-                    accept=lambda a: metadata.authors_on_page(path, a),
-                    deadline=12)
-            except enrich.NetworkError:
-                hit = None
-            if hit:
-                p.title = hit.get("title") or p.title
-                p.authors = hit.get("authors") or p.authors
-                p.year = hit.get("year") or p.year
-                p.venue = hit.get("venue") or p.venue
-                p.doi = hit.get("doi") or p.doi
-                p.citations, p.cite_src = hit.get("citations"), hit.get("src")
-                p.ext_id = hit.get("ext_id")
-                p.meta_source = hit["src"]
+            _lookup_online(p, [p.title, metadata.filename_query(os.path.basename(path))])
         say("Choosing a category…")
         if abstract_hint and len(abstract_hint) > len(p.abstract or ""):
             p.abstract = abstract_hint            # e.g. the arXiv abstract from Discover

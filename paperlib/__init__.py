@@ -1,3 +1,3 @@
 """PaperLibrary — a lightweight Mendeley/Zotero-style manager for a folder of PDFs."""
 
-__version__ = "1.0.0"
+__version__ = "1.2.0"

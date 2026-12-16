@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
+from . import filedrop, links
 from .reader import ReaderView
 from .home import HomeView
 from .trash import move_to_trash
@@ -99,6 +100,7 @@ class App(ttk.Frame):
         self.reload_list()
         self.update_status()
         self.open_home()
+        self.after(1500, self.fill_links)
 
     def open_home(self):
         if self._add_view is not None:
@@ -136,7 +138,7 @@ class App(ttk.Frame):
         # One text action, the rest compact icon pills with tooltips, so the row stays narrow
         # enough to never be clipped.
         for text, cmd, kind, tip in (
-                ("＋ Add Paper", self.add_from_url, "accent", "Add a paper from a PDF link"),
+                ("＋ Add Paper", self.add_from_url, "accent", "Add papers from a link or PDF files"),
                 ("✦", self.open_discover, "plain", "Discover new papers"),
                 ("↻", self.rescan, "plain", "Rescan folders"),
                 ("⬇", self.update_citations_all, "plain", "Update citations & metadata"),
@@ -156,14 +158,22 @@ class App(ttk.Frame):
         sbox.pack(fill="x")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._on_search())
+        RoundButton(sbox, "◧", command=lambda: self.toggle_sidebar(True), bg=P["sidebar"],
+                    padx=8, tooltip="Hide sidebar  (⌘B)").pack(side="right", padx=(8, 0))
         ent = ttk.Entry(sbox, textvariable=self.search_var, style="Search.TEntry", width=12)
-        ent.pack(fill="x")
+        ent.pack(side="left", fill="x", expand=True)
         ent.bind("<Escape>", lambda e: self.search_var.set(""))
         self._search_entry = ent
         self._search_hint(ent)
         self.side = Sidebar(left, self._on_sidebar_pick)
         self.side.pack(fill="both", expand=True)
         outer.add(left, weight=0)
+        self._left, self._side_w = left, 230
+        # with the sidebar hidden, a narrow strip keeps the button that brings it back
+        self._rail = ttk.Frame(self, style="Side.TFrame", padding=(6, 14, 6, 0))
+        RoundButton(self._rail, "◧", command=lambda: self.toggle_sidebar(True), bg=P["sidebar"],
+                    padx=8, tooltip="Show sidebar  (⌘B)").pack()
+        self._side_shown = tk.BooleanVar(value=self.lib.get_meta("side_shown", "1") == "1")
 
         # --- middle: header + paper table ---
         mid = ttk.Frame(outer)
@@ -178,20 +188,22 @@ class App(ttk.Frame):
         self._libview = libview
         self._build_header(libview)
         tbl = ttk.Frame(libview, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
-        cols = ("fav", "loc", "title", "authors", "year", "cites", "category")
+        cols = ("fav", "loc", "title", "authors", "year", "cites", "page", "code",
+                "category")
         self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
         # modest base widths (columns stretch): a wide table must not squeeze the detail panel to
         # nothing in a small window
         headings = {"fav": ("★", 30), "loc": ("", 30), "title": ("TITLE", 260),
                     "authors": ("AUTHORS", 150),
                     "year": ("YEAR", 52), "cites": ("CITES", 58),
+                    "page": ("PAGE", 46), "code": ("CODE", 48),
                     "category": ("CATEGORY", 110)}
         self._sort_state = {}
+        centred = ("year", "cites", "loc", "fav", "page", "code")
         for c, (label, w) in headings.items():
-            self.tree.heading(c, text=label,
-                              anchor="center" if c in ("year", "cites", "loc", "fav") else "w",
+            self.tree.heading(c, text=label, anchor="center" if c in centred else "w",
                               command=lambda c=c: self._sort_by(c))
-            anchor = "center" if c in ("year", "cites", "loc", "fav") else "w"
+            anchor = "center" if c in centred else "w"
             self.tree.column(c, width=w, minwidth=26 if c in ("loc", "fav") else 40,
                              anchor=anchor,
                              stretch=(c in ("title", "authors")))
@@ -201,6 +213,7 @@ class App(ttk.Frame):
         self.tree.tag_configure("missing", foreground=P["faint"])
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
+        self.tree.bind("<Configure>", lambda e: self.after_idle(self._fit_columns), add="+")
         self.tree.bind("<<TreeviewSelect>>", self._on_select, add="+")
         for seq in ("<Button-2>", "<Control-Button-1>"):       # right-click menu
             self.tree.bind(seq, self._tree_menu)
@@ -211,17 +224,34 @@ class App(ttk.Frame):
         self._last_row_press = (None, 0.0)
         self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
         self.tree.bind("<ButtonRelease-1>", self._tree_release, add="+")
+        self.tree.bind("<Motion>", lambda e: self.tree.configure(
+            cursor="pointinghand" if self._link_at(e) else ""), add="+")
         outer.add(mid, weight=3)
 
         # --- right: detail (can be hidden with ⌘I / View menu) ---
         right = ttk.Frame(outer, width=340, style="Panel.TFrame")
         self._build_detail(right)
         self._outer, self._right = outer, right
+        self._apply_sidebar_visibility()
         # Off by default; only the ◨ button / ⌘I / View menu turns it on.
         self._detail_shown = tk.BooleanVar(value=self.lib.get_meta("detail_shown", "0") == "1")
         if self._detail_shown.get():
             outer.add(right, weight=1)
         self.after(60, self._place_sashes)
+
+    def _fit_columns(self):
+        """When the table gets narrower, shrink title and authors, so that the columns on the right
+        (links, category) stay in view."""
+        t = self.tree
+        widths = {c: t.column(c, "width") for c in t["columns"]}
+        over = sum(widths.values()) - t.winfo_width()
+        if over <= 0 or t.winfo_width() < 50:
+            return
+        for c, least in (("authors", 90), ("title", 140), ("category", 70)):
+            cut = min(over, max(0, widths[c] - least))
+            if cut:
+                t.column(c, width=widths[c] - cut)
+                over -= cut
 
     def _search_hint(self, ent):
         """Grey 'Search' placeholder inside the sidebar search field."""
@@ -249,7 +279,8 @@ class App(ttk.Frame):
 
     # Sections of the detail panel, in display order: (key, menu label).
     DETAIL_SECTIONS = [("title", "Title"), ("authors", "Authors"),
-                       ("yearvenue", "Year / Venue"), ("doi", "DOI"), ("tags", "Tags"),
+                       ("yearvenue", "Year / Venue"), ("doi", "DOI"),
+                       ("links", "Project page / GitHub"), ("tags", "Tags"),
                        ("cites", "Citations"), ("notes", "Notes"),
                        ("related", "Related papers")]
 
@@ -275,13 +306,49 @@ class App(ttk.Frame):
                                    foreground=self.P["accent"], font=theme.F["bold"])
         self.hero_meta.pack(anchor="w", pady=(8, 2))
         self.local_var = tk.StringVar()
-        ttk.Label(wrap, textvariable=self.local_var, style="PanelMuted.TLabel",
-                  font=theme.F["small"]).pack(anchor="w", pady=(0, 14))
+        facts = ttk.Frame(wrap, style="Panel.TFrame"); facts.pack(fill="x", pady=(0, 12))
+        self._link_bar = ttk.Frame(facts, style="Panel.TFrame")    # project page / GitHub
+        self._link_bar.pack(side="right")
+        ttk.Label(facts, textvariable=self.local_var, style="PanelMuted.TLabel",
+                  font=theme.F["small"]).pack(side="left")
         wrap.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 40, 120))
                                             for w in (self.hero_title, self.hero_authors)])
 
+        # editable fields: scroll when the window is too low for all of them
+        area = ttk.Frame(wrap, style="Panel.TFrame")
+        canvas = tk.Canvas(area, bg=self.P["panel"], highlightthickness=0, height=1,
+                           yscrollincrement=1)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        fields = ttk.Frame(canvas, style="Panel.TFrame")
+        inner = canvas.create_window(0, 0, anchor="nw", window=fields)
+
+        def fit(_=None):
+            canvas.itemconfigure(inner, width=canvas.winfo_width())
+            need = fields.winfo_reqheight()
+            canvas.configure(scrollregion=(0, 0, 1, max(need, canvas.winfo_height())))
+            if need > canvas.winfo_height() > 1:
+                sb.place(in_=area, relx=1.0, x=16, y=0, relheight=1, anchor="ne")  # in the margin
+                sb.lift()
+            else:
+                sb.place_forget()
+                canvas.yview_moveto(0)
+        canvas.bind("<Configure>", fit)
+        fields.bind("<Configure>", fit)
+
+        def reveal(e):                           # Tab into a field below the fold
+            w = e.widget
+            top = w.winfo_rooty() - fields.winfo_rooty()
+            first = canvas.canvasy(0)
+            if top < first:
+                canvas.yview_scroll(int(top - first) - 24, "units")
+            elif top + w.winfo_height() > first + canvas.winfo_height():
+                canvas.yview_scroll(int(top + w.winfo_height() - first
+                                        - canvas.winfo_height()) + 8, "units")
+
         def section(key):
-            f = ttk.Frame(wrap, style="Panel.TFrame")
+            f = ttk.Frame(fields, style="Panel.TFrame")
             self._sections[key] = f
             return f
 
@@ -297,6 +364,13 @@ class App(ttk.Frame):
         ttk.Label(vcol, text="VENUE", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
         self.d_venue = ttk.Entry(vcol); self.d_venue.pack(fill="x")
         self.d_doi = self._field(section("doi"), "DOI")
+        box = section("links")
+        self.d_links = {}                        # kind -> entry
+        self._links_loaded = {"page": "", "code": ""}
+        for kind, label in (("page", "Project page"), ("code", "GitHub / code")):
+            self.d_links[kind] = self._field(box, label)
+            if kind == "page":
+                self.d_links[kind].pack(pady=(0, 12))
         self.d_tags = self._field(section("tags"), "Tags (comma-separated)")
 
         # citations
@@ -346,6 +420,20 @@ class App(ttk.Frame):
         self.src_var = tk.StringVar(value="")
         ttk.Label(wrap, textvariable=self.src_var, style="PanelMuted.TLabel",
                   font=theme.F["small"]).pack(side="bottom", anchor="w", pady=(8, 8))
+        area.pack(fill="both", expand=True)
+
+        def wire(w):
+            for c in w.winfo_children():
+                wire(c)
+            if isinstance(w, (tk.Text, ttk.Entry)):
+                w.bind("<FocusIn>", reveal, add="+")
+            if not isinstance(w, (tk.Text, tk.Listbox)):     # these scroll themselves
+                theme.bind_scroll(w, lambda px: sb.winfo_manager() and
+                                  canvas.yview_scroll(px, "units"))
+        wire(fields)
+        theme.bind_scroll(canvas, lambda px: sb.winfo_manager() and
+                          canvas.yview_scroll(px, "units"))
+        self._fields_canvas = canvas
 
         hidden = set(filter(None, (self.lib.get_meta("detail_hidden", "") or "").split(",")))
         self._section_vars = {k: tk.BooleanVar(value=k not in hidden)
@@ -383,14 +471,38 @@ class App(ttk.Frame):
         elif not visible and shown:
             self._outer.forget(self._right)
 
+    def toggle_sidebar(self, *_):
+        """Turn the left sidebar on/off (◧ button, ⌘B, View menu)."""
+        show = not self._side_shown.get() if _ else self._side_shown.get()
+        self._side_shown.set(show)
+        self.lib.set_meta("side_shown", "1" if show else "0")
+        self.lib.conn.commit()
+        self._apply_sidebar_visibility()
+
+    def _apply_sidebar_visibility(self):
+        o, show = self._outer, self._side_shown.get()
+        shown = str(self._left) in map(str, o.panes())
+        if show and not shown:
+            self._rail.pack_forget()
+            o.insert(0, self._left, weight=0)
+            self.after(60, self._place_sashes)
+        elif not show and shown:
+            if o.winfo_ismapped():
+                self._side_w = max(160, o.sashpos(0))      # come back at the same width
+            o.forget(self._left)
+            self._rail.pack(side="left", fill="y", before=o)
+
     def _place_sashes(self):
         """Sidebar ~230 px, detail panel ~340 px (less in a very small window)."""
         o = self._outer
         o.update_idletasks()
         total = o.winfo_width()
-        o.sashpos(0, 230)
-        if len(o.panes()) == 3:
-            o.sashpos(1, max(total - min(360, int(total * 0.34)), 230 + 300))
+        panes = list(map(str, o.panes()))
+        side = self._side_w if str(self._left) in panes else 0
+        if side:
+            o.sashpos(0, side)
+        if str(self._right) in panes:
+            o.sashpos(len(panes) - 2, max(total - min(360, int(total * 0.34)), side + 300))
 
     def _set_claude_lang(self):
         self.lib.set_meta("claude_lang", self._claude_lang.get())
@@ -407,6 +519,8 @@ class App(ttk.Frame):
         top = self.winfo_toplevel()
         menubar = tk.Menu(top)
         view = tk.Menu(menubar, tearoff=0)
+        view.add_checkbutton(label="Sidebar", variable=self._side_shown,
+                             command=self.toggle_sidebar, accelerator="Cmd+B")
         view.add_checkbutton(label="Detail panel", variable=self._detail_shown,
                              command=self.toggle_detail, accelerator="Cmd+I")
         view.add_separator()
@@ -442,6 +556,8 @@ class App(ttk.Frame):
             pass
         for seq in ("<Command-i>", "<Command-I>", "<Control-i>"):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
+        for seq in ("<Command-b>", "<Command-B>"):
+            top.bind_all(seq, lambda e: self.toggle_sidebar(e))
 
     def _field(self, parent, label):
         label = re.sub(r"\s*\(.*\)$", "", label).upper()      # "AUTHORS"
@@ -449,6 +565,93 @@ class App(ttk.Frame):
         e = ttk.Entry(parent)
         e.pack(fill="x")
         return e
+
+    def _show_links(self, p, keep_typed=False):
+        """Project page / GitHub: entries, and buttons under the title to open them."""
+        for kind, e in self.d_links.items():
+            url = (p and p[f"{kind}_url"]) or ""
+            if not (keep_typed and e.get().strip() != self._links_loaded[kind]):
+                self._set_entry(e, url)
+            self._links_loaded[kind] = url
+        for w in self._link_bar.winfo_children():
+            w.destroy()
+        if not p:
+            return
+        online = (p["links_src"] or "").split(",")
+        for kind, text in (("page", "Page ↗"), ("code", "GitHub ↗")):
+            url = p[f"{kind}_url"]
+            if url:
+                unsure = kind in online
+                RoundButton(self._link_bar, text + (" ?" if unsure else ""), height=24, padx=9,
+                            bg=self.P["panel"], font=theme.F["small"],
+                            command=lambda u=url: links.open_url(u),
+                            tooltip="From Hugging Face, may be unofficial" if unsure else
+                            url if len(url) < 50 else url[:49] + "…"
+                            ).pack(side="left", padx=(4, 0))
+
+    def fill_links(self):
+        """Find project pages and repositories in the background (new papers only)."""
+        if getattr(self, "_linking", False):
+            self._link_again = True              # papers were added meanwhile
+            return
+        self._linking, self._link_again = True, False
+        q = queue.Queue()
+        db_path, root = self.lib.db_path, self.lib.root
+
+        def worker():
+            try:
+                wl = db.Library(db_path, root)
+                try:
+                    links.fill(wl, on_paper=q.put, stop=lambda: self._link_again)
+                finally:
+                    wl.close()
+            except Exception:                    # a nicety: never bother the user with it
+                pass
+            q.put(None)
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            try:
+                while True:
+                    pid = q.get_nowait()
+                    if pid is None:
+                        self._linking = False
+                        if self._link_again:
+                            self.fill_links()
+                        return
+                    self._links_found(pid)
+            except queue.Empty:
+                pass
+            self.after(300, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(300, poll)
+
+    LINK_MARK = {"page": "↗", "code": "</>"}
+
+    def _links_found(self, pid):
+        p = self.lib.get_paper(pid)
+        if not p:
+            return
+        for shown in self.papers:
+            if shown["id"] == pid:
+                shown.update({k: p[k] for k in ("page_url", "code_url", "links_src")})
+        if self.tree.exists(str(pid)):
+            for kind, mark in self.LINK_MARK.items():
+                self.tree.set(str(pid), kind, mark if p[f"{kind}_url"] else "")
+        if pid == self.current_id:
+            self._show_links(p, keep_typed=True)
+
+    def _link_at(self, e):
+        """URL behind the PAGE / CODE cell under the pointer, or None."""
+        row = self.tree.identify_row(e.y)
+        if not row or self.tree.identify_region(e.x, e.y) != "cell":
+            return None
+        col = self.tree.column(self.tree.identify_column(e.x), "id")
+        if col not in self.LINK_MARK or not self.tree.set(row, col):
+            return None
+        return next((p[f"{col}_url"] for p in self.papers if str(p["id"]) == row), None)
 
     # ------------------------------------------------------------------
     # sidebar
@@ -556,7 +759,9 @@ class App(ttk.Frame):
             self.tree.insert("", "end", iid=str(p["id"]),
                              values=("★" if p.get("favorite") else "☆",
                                      LOCAL_MARK[p["_loc"]], title, authors,
-                                     p["year"] or "", cites, p["category"]),
+                                     p["year"] or "", cites,
+                                     *(m if p[f"{k}_url"] else ""
+                                       for k, m in self.LINK_MARK.items()), p["category"]),
                              tags=tags)
 
     def _sort_by(self, col):
@@ -574,6 +779,8 @@ class App(ttk.Frame):
                 return (p["authors"][0].lower() if p["authors"] else "~")
             if col == "year":
                 return p["year"] or 0
+            if col in self.LINK_MARK:
+                return not p[f"{col}_url"]           # papers with a link first
             if col == "cites":
                 # Unknown citation counts sort to the bottom either direction.
                 c = p["citations"]
@@ -608,6 +815,11 @@ class App(ttk.Frame):
         region = self.tree.identify_region(e.x, e.y)
         if row and region == "cell" and self.tree.identify_column(e.x) == "#1":
             self.toggle_favorite(int(row))           # ★ column: toggle, don't open
+            self._last_row_press = (None, 0.0)
+            return "break"
+        url = self._link_at(e)
+        if url:                                      # PAGE / CODE column: open in the browser
+            links.open_url(url)
             self._last_row_press = (None, 0.0)
             return "break"
         now = time.monotonic()
@@ -685,6 +897,7 @@ class App(ttk.Frame):
         for e in (self.d_title, self.d_authors, self.d_year, self.d_venue, self.d_doi,
                   self.d_tags):
             self._set_entry(e, "")
+        self._show_links(None)
         self.d_notes.delete("1.0", "end")
         self.rel_list.delete(0, "end")
         self.cite_var.set("Citations: —")
@@ -729,6 +942,7 @@ class App(ttk.Frame):
         miss = "  ⚠ file missing" if p["missing"] else ""
         self.src_var.set(f"{p['filename']}  ·  metadata: {src}{miss}")
         self._set_cite_label(p)
+        self._show_links(p)
         self._load_relations(pid)
 
     def _set_cite_label(self, p):
@@ -760,6 +974,15 @@ class App(ttk.Frame):
         authors = [a.strip() for a in self.d_authors.get().split(",") if a.strip()]
         tags = [t.strip() for t in self.d_tags.get().split(",") if t.strip()]
         before = self.lib.get_paper(self.current_id)
+        urls = {}                                # links the user changed
+        for kind, e in self.d_links.items():
+            raw = e.get().strip()
+            if raw != self._links_loaded[kind]:
+                urls[kind] = links.clean(raw)
+                if raw and not urls[kind]:
+                    messagebox.showwarning("Invalid link", f"Not a web address:\n{raw}")
+                    e.focus_set()
+                    return
         title = self.d_title.get().strip()
         # Hand-corrected title/authors are kept through online refreshes.
         lock = bool(before) and (title != (before["title"] or "")
@@ -774,6 +997,11 @@ class App(ttk.Frame):
             notes=self.d_notes.get("1.0", "end").strip(),
             authors=authors, tags=tags,
         )
+        if urls and before:
+            self.lib.set_links_by_hand(self.current_id,
+                                       urls.get("page", before["page_url"]),
+                                       urls.get("code", before["code_url"]))
+            self.load_detail(self.current_id)
         self.refresh_sidebar()
         self.reload_list(select_id=self.current_id)
         self.status_var.set("Saved.")
@@ -846,6 +1074,8 @@ class App(ttk.Frame):
         if self._view == "reader" and self._reader_view is not None:
             self._reader_view.focus_find()
         elif self._view == "library":
+            if not self._side_shown.get():       # the search field lives in the sidebar
+                self.toggle_sidebar(True)
             self._search_entry.focus_set()
         return "break"
 
@@ -911,11 +1141,16 @@ class App(ttk.Frame):
             self.tree.focus(row)
             self.load_detail(int(row))
         pid = int(row)
-        fav = (self.lib.get_paper(pid) or {}).get("favorite")
+        paper = self.lib.get_paper(pid) or {}
+        fav = paper.get("favorite")
         m = tk.Menu(self, tearoff=0)
         m.add_command(label="Read", command=lambda: self._open_row(pid))
         m.add_command(label="Open in Preview", command=self.open_current_external)
         m.add_command(label="Show in Finder", command=self.reveal_current)
+        for key, label in (("page_url", "Open Project Page"), ("code_url", "Open GitHub")):
+            if paper.get(key):
+                m.add_command(label=label, command=lambda u=paper[key]: links.open_url(u))
+        m.add_command(label="Edit Links…", command=lambda: LinksDialog(self, pid))
         m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
                       command=lambda: self.toggle_favorite(pid))
         m.add_separator()
@@ -1015,6 +1250,7 @@ class App(ttk.Frame):
             return
         self.refresh_sidebar()
         self.reload_list(select_id=self.current_id)
+        self.fill_links()
         messagebox.showinfo(
             "Scan complete",
             f"Total {res['total']} PDFs\nAdded {res['added']} · "
@@ -1271,13 +1507,20 @@ class App(ttk.Frame):
 
     def add_from_url(self, url=None, title=None, key=None, abstract=None):
         """Add a paper from a link, inside the main window (no extra window)."""
+        self._open_add(lambda: AddPaperView(self._mid, self, url=url, title_hint=title, key=key,
+                                            abstract_hint=abstract))
+
+    def add_from_file(self):
+        """Add PDFs from this Mac: drop them in, Claude fills in the rest."""
+        self._open_add(lambda: AddFileView(self._mid, self))
+
+    def _open_add(self, make):
         if self._add_view is not None:
             self._add_view.discard()
             self._add_view.destroy()
         else:
             self._add_return = self._view
-        self._add_view = AddPaperView(self._mid, self, url=url, title_hint=title, key=key,
-                                      abstract_hint=abstract)
+        self._add_view = make()
         self._show_view("add")
         self.side.select("add")
 
@@ -1370,6 +1613,10 @@ class App(ttk.Frame):
 class AddPaperView(ttk.Frame):
     """Paste a PDF link -> download, identify, suggest a folder -> confirm."""
 
+    MODE = "url"
+    SUBTITLE = ("Paste a link — the PDF is downloaded, identified and filed into a category "
+                "you confirm.")
+
     def __init__(self, parent, app, url=None, title_hint=None, key=None, abstract_hint=None):
         super().__init__(parent)
         self.app = app
@@ -1381,19 +1628,17 @@ class AddPaperView(ttk.Frame):
 
         head = ttk.Frame(self, padding=(24, 18, 18, 14)); head.pack(fill="x")
         ttk.Label(head, text="Add Paper", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(head, text="Paste a link — the PDF is downloaded, identified and filed "
-                  "into a category you confirm.", style="Sub.TLabel").pack(anchor="w")
+        ttk.Label(head, text=self.SUBTITLE, style="Sub.TLabel").pack(anchor="w")
+        modes = ttk.Frame(head); modes.pack(anchor="w", pady=(12, 0))
+        for mode, text, cmd in (("url", "From URL", app.add_from_url),
+                                ("file", "From File", app.add_from_file)):
+            on = mode == self.MODE
+            RoundButton(modes, text, command=None if on else cmd,
+                        kind="accent" if on else "plain").pack(side="left", padx=(0, 6))
 
         frm = ttk.Frame(self, padding=(24, 0, 24, 12))
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="PDF LINK  (direct .pdf, arXiv abs/pdf, OpenReview forum)",
-                  style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        self.url_var = tk.StringVar(value=self._prefill or self._clipboard_url())
-        url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
-        url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
-        url_ent.bind("<Return>", lambda e: self._fetch())
-        self.fetch_btn = ttk.Button(frm, text="Fetch", command=self._fetch)
-        self.fetch_btn.grid(row=1, column=2, padx=(6, 0), pady=(2, 8))
+        self._build_source(frm)
 
         self.status = tk.StringVar(value="")
         ttk.Label(frm, textvariable=self.status, style="Sub.TLabel",
@@ -1429,7 +1674,20 @@ class AddPaperView(ttk.Frame):
                                    state="disabled", style="Accent.TButton")
         self.save_btn.pack(side="left")
         ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=(8, 0))
+        self._btns = btns
         frm.columnconfigure(1, weight=1)
+
+    def _build_source(self, frm):
+        """Rows 0-1: where the paper comes from."""
+        ttk.Label(frm, text="PDF LINK  (direct .pdf, arXiv abs/pdf, OpenReview forum)",
+                  style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        self.url_var = tk.StringVar(value=self._prefill or self._clipboard_url())
+        url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
+        url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
+        url_ent.bind("<Return>", lambda e: self._fetch())
+        self.fetch_btn = ttk.Button(frm, text="Fetch", command=self._fetch)
+        self.fetch_btn.grid(row=1, column=2, padx=(6, 0), pady=(2, 8))
+
         url_ent.focus_set()
         if self.url_var.get():
             url_ent.select_range(0, "end")
@@ -1521,7 +1779,7 @@ class AddPaperView(ttk.Frame):
         threading.Thread(target=worker, daemon=True).start()
         app.after(120, poll)
 
-    VERIFIED = ("OpenAlex", "Semantic Scholar", "Crossref")
+    VERIFIED = importer.VERIFIED
 
     def _start_claude(self, title, abstract, page_text=None):
         """Ask Claude in a background thread."""
@@ -1565,9 +1823,7 @@ class AddPaperView(ttk.Frame):
             p.venue = meta["venue"] or p.venue
             p.doi = meta["doi"] or p.doi
             p.meta_source = "Claude (from the PDF)"
-            a = p.authors or []
-            self.auth_lbl.config(text=", ".join(a[:8]) + (f" … (+{len(a) - 8})"
-                                                         if len(a) > 8 else "") or "—")
+            self._show_meta(p)
         # take Claude's pick unless the user already chose something themselves
         if cl and cl.get("category") and self.cat_var.get() == (p.auto_category or ""):
             p.category = cl["category"]
@@ -1576,20 +1832,26 @@ class AddPaperView(ttk.Frame):
             p.auto_category = p.category
         self._render_suggestions(p)
 
+    def _show_meta(self, p):
+        """Authors, then year · venue · DOI on a second line."""
+        a = p.authors or []
+        more = [str(x) for x in (p.year, p.venue, p.doi and f"doi:{p.doi}") if x]
+        self.auth_lbl.config(text=(", ".join(a[:8]) + (f" … (+{len(a) - 8})" if len(a) > 8 else "")
+                                   or "—") + ("\n" + "  ·  ".join(more) if more else ""))
+
     def _show(self, p):
         if not self.winfo_exists():
             importer.discard(p)
             return
         self.pending = p
-        self.fetch_btn.config(state="normal")
+        if self.MODE == "url":
+            self.fetch_btn.config(state="normal")
         self.title_var.set(p.title or "")
-        a = p.authors or []
-        self.auth_lbl.config(text=", ".join(a[:8]) + (f" … (+{len(a) - 8})" if len(a) > 8 else "")
-                             or "—")
+        self._show_meta(p)
         self.file_var.set(p.filename)
         p.claude_waiting = False
-        if getattr(p, "claude", None) is None and not getattr(p, "claude_error", None) \
-                and claude_suggest.enabled():
+        if self.MODE == "url" and getattr(p, "claude", None) is None \
+                and not getattr(p, "claude_error", None) and claude_suggest.enabled():
             # one call: category + (when the online lookup failed) metadata
             need_meta = p.meta_source not in self.VERIFIED and p.first_text
             job = getattr(self, "_claude_job", None)
@@ -1600,7 +1862,7 @@ class AddPaperView(ttk.Frame):
             p.claude_waiting = True
             self.after(150, lambda: self._await_claude(p, job))
         cl = getattr(p, "claude", None)
-        if cl and cl.get("category"):
+        if cl and cl.get("category") and not p.reviewed:
             p.category = cl["category"]           # Claude's pick wins
             p.confident = True
         p.auto_category = p.category
@@ -1703,12 +1965,16 @@ class AddPaperView(ttk.Frame):
         except OSError as e:
             messagebox.showerror("Cannot save", f"Could not move the file:\n{e}", parent=self)
             return
+        self._saved(pid, p)
+
+    def _saved(self, pid, p):
         self.pending = None
         self.app.close_add_view(go_back=False)
         self.app.refresh_sidebar()
         self.app.goto_paper(pid)
         self.app.update_status()
         self.app.status_var.set(f"Added to {p.category}/")
+        self.app.fill_links()
 
     def discard(self):
         self.app.discover_dl(self._key, None)
@@ -1718,6 +1984,298 @@ class AddPaperView(ttk.Frame):
 
     def _cancel(self):
         self.app.close_add_view()
+
+
+class AddFileView(AddPaperView):
+    """Drop PDFs -> Claude reads, names and sorts each one -> confirm one by one or all at once."""
+
+    MODE = "file"
+    SUBTITLE = ("Drop PDFs — Claude fills in the metadata and picks a category. The files are "
+                "copied; your originals stay where they are.")
+    WORKERS = 2                     # papers identified at the same time
+    ZONE_H = 120
+
+    def __init__(self, parent, app):
+        self.items = []             # dicts: path, state, msg, pending
+        self.current = None         # the item shown in the form
+        self._todo = queue.Queue()
+        self._events = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._running = 0
+        self._last_saved = None
+        self._drop = None
+        super().__init__(parent, app)
+        self.save_all_btn = ttk.Button(self._btns, text="Save all ready", command=self._save_all)
+        self.cat_var.trace_add("write", lambda *_: self._cat_changed())
+        self.after_idle(self._enable_drop)
+        self.after(120, self._poll)
+
+    # ---- drop zone + file list ----
+    def _build_source(self, frm):
+        P = theme.P
+        self.zone = tk.Canvas(frm, height=self.ZONE_H, bg=P["bg"], highlightthickness=0,
+                              cursor="hand2")
+        self.zone.grid(row=0, column=0, columnspan=3, sticky="we", pady=(0, 8))
+        self.zone.bind("<Configure>", lambda e: self._draw_zone())
+        self.zone.bind("<ButtonRelease-1>", lambda e: self._browse())
+
+        self.list_frame = ttk.Frame(frm)       # shown with the first file
+        self.files = ttk.Treeview(self.list_frame, columns=("state", "title", "category"),
+                                  show="headings", selectmode="browse", height=5)
+        for c, label, w, stretch in (("state", "STATUS", 150, False), ("title", "PAPER", 360, True),
+                                     ("category", "CATEGORY", 150, False)):
+            self.files.heading(c, text=label, anchor="w")
+            self.files.column(c, width=w, minwidth=60, anchor="w", stretch=stretch)
+        sb = ttk.Scrollbar(self.list_frame, orient="vertical", command=self.files.yview)
+        self.files.configure(yscrollcommand=sb.set)
+        self.files.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.files.bind("<<TreeviewSelect>>", self._on_pick)
+
+    def _draw_zone(self, hover=False):
+        P, z = theme.P, self.zone
+        z.delete("all")
+        w, h = z.winfo_width(), z.winfo_height()
+        z.create_rectangle(2, 2, w - 3, h - 3, dash=(6, 4), width=2,
+                           outline=P["accent"] if hover else P["faint"],
+                           fill=P["hover"] if hover else P["panel"])
+        can_drop = self._drop is not None
+        z.create_text(w / 2, h / 2 - 12, font=theme.F["bold"], fill=P["text"],
+                      text="Release to add" if hover else
+                      "Drop PDF files here" if can_drop else "Click to choose PDF files")
+        z.create_text(w / 2, h / 2 + 12, font=theme.F["small"], fill=P["muted"],
+                      text="or click to choose files — several at once is fine" if can_drop else
+                      "Several at once is fine")
+
+    def _enable_drop(self):
+        if self.winfo_exists() and filedrop.available(self):
+            self._drop = filedrop.FileDrop(self, self.add_files, self._draw_zone)
+            self._draw_zone()
+
+    def _browse(self):
+        from tkinter import filedialog
+        self.add_files(filedialog.askopenfilenames(
+            parent=self, title="Choose PDF files", filetypes=[("PDF files", "*.pdf")]))
+
+    def add_files(self, paths):
+        have = {i["path"] for i in self.items if i["state"] not in ("error", "saved")}
+        for path in paths or ():
+            if path in have:
+                continue
+            have.add(path)
+            item = {"path": path, "state": "working", "msg": "Waiting…", "pending": None}
+            self.items.append(item)
+            self.files.insert("", "end", iid=str(len(self.items) - 1))
+            self._row(item)
+            self._todo.put(item)
+        if not self.items:
+            return
+        if not self.list_frame.winfo_manager():
+            self.list_frame.grid(row=1, column=0, columnspan=3, sticky="we", pady=(0, 8))
+            self.zone.config(height=64)      # leave room for the form in a 720 px window
+        self.files.config(height=min(5, len(self.items)))
+        if self.current is None or self.current["state"] in ("saved", "error"):
+            self._pick_next()
+        with self._lock:
+            start = min(self.WORKERS - self._running, self._todo.qsize())
+            self._running += max(0, start)
+        for _ in range(start):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    # ---- background: one paper after the other ----
+    def _work(self):
+        app, wl = self.app, None
+        try:
+            wl = db.Library(app.lib.db_path, app.lib.root)
+            while True:
+                with self._lock:             # decided together with add_files()
+                    if self._closed or self._todo.empty():
+                        return
+                    item = self._todo.get_nowait()
+                try:
+                    p = importer.from_file(
+                        item["path"], wl, ask_claude=claude_suggest.enabled(),
+                        progress=lambda m, i=item: self._events.put((i, "msg", m)))
+                except importer.ImportError_ as e:
+                    self._events.put((item, "err", str(e)))
+                except Exception as e:       # unexpected: still tell the user
+                    self._events.put((item, "err", f"{type(e).__name__}: {e}"))
+                else:
+                    with self._lock:
+                        if self._closed:
+                            importer.discard(p)
+                            return
+                        item["pending"] = p
+                    self._events.put((item, "ok", p))
+        finally:
+            if wl is not None:
+                wl.close()
+            with self._lock:
+                self._running -= 1
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        self.after(120, self._poll)
+        while True:
+            try:
+                item, kind, val = self._events.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "ok":
+                item["state"] = "ready"
+            else:
+                item["msg"] = val
+                if kind == "err":
+                    item["state"] = "error"
+            self._row(item)
+            if item is self.current:
+                self._load(item)
+            elif kind == "ok" and (self.current is None or self.current["state"] != "ready"):
+                self._pick(item)             # something to review: show it now
+            self._update_save_all()
+
+    # ---- list <-> form ----
+    def _row(self, item):
+        p = item["pending"]
+        state = {"working": "… " + item["msg"], "error": "✕ " + item["msg"],
+                 "saved": "✓ Saved"}.get(item["state"])
+        if state is None:
+            state = ("⚠ Already in library" if p.duplicate else
+                     "✓ Ready" if p.category else "⚠ Pick a category")
+        self.files.item(str(self.items.index(item)), values=(
+            state, (p and p.title) or os.path.basename(item["path"]),
+            p.category.replace("_", " ") if p else ""))
+
+    def _pick(self, item):
+        iid = str(self.items.index(item))
+        self.files.selection_set(iid)
+        self.files.see(iid)
+        self._on_pick()                      # now, not when Tk delivers the event
+
+    def _pick_next(self):
+        for state in ("ready", "working", "error"):
+            item = next((i for i in self.items if i["state"] == state), None)
+            if item:
+                self._pick(item)
+                return
+
+    def _on_pick(self, _evt=None):
+        sel = self.files.selection()
+        if not sel or self.items[int(sel[0])] is self.current:
+            return
+        self._stash()
+        self.current = self.items[int(sel[0])]
+        self._load(self.current)
+
+    def _cat_changed(self):
+        if self.pending:                     # keeps the list and "Save all" count in step
+            self.pending.category = self.cat_var.get().strip()
+            self._row(self.current)
+            self._update_save_all()
+
+    def _stash(self):
+        """Keep what the user typed for the paper in the form."""
+        p = self.pending
+        if p:
+            p.title = self.title_var.get().strip() or p.title
+            p.category = self.cat_var.get().strip()
+            p.filename = self.file_var.get().strip() or p.filename
+            p.reviewed = True
+            self._row(self.current)
+            self._update_save_all()
+
+    def _load(self, item):
+        if item["state"] == "ready":
+            self._show(item["pending"])
+            return
+        self.pending = None
+        for v in (self.title_var, self.cat_var, self.file_var):
+            v.set("")
+        self.auth_lbl.config(text="")
+        for w in self.sugg_frame.winfo_children():
+            w.destroy()
+        self.save_btn.config(state="disabled")
+        name = os.path.basename(item["path"])
+        self.status.set({"error": "⚠ ", "saved": "✓ Saved: "}.get(item["state"], "")
+                        + (name if item["state"] == "saved" else f"{name} — {item['msg']}"))
+
+    # ---- saving ----
+    def _ready(self):
+        return [i for i in self.items if i["state"] == "ready" and i["pending"].category
+                and not i["pending"].duplicate]
+
+    def _update_save_all(self):
+        n = len(self._ready())
+        self.save_all_btn.config(text=f"Save all ready ({n})")
+        if len(self.items) > 1 and not self.save_all_btn.winfo_manager():
+            self.save_all_btn.pack(side="left", padx=(8, 0))
+        self.save_all_btn.config(state="normal" if n else "disabled")
+
+    def _saved(self, pid, p):
+        item = next(i for i in self.items if i["pending"] is p)
+        self._mark_saved(item, pid)
+        self._after_save(f"Added to {p.category}/")
+
+    def _mark_saved(self, item, pid):
+        item["state"], self._last_saved = "saved", pid
+        self._row(item)
+        item["pending"] = None
+        if item is self.current:
+            self.pending = None
+
+    def _save_all(self):
+        self._stash()
+        saved, problems = 0, []
+        for item in self._ready():
+            p = item["pending"]
+            # the same paper may have been dropped twice
+            p.duplicate = importer.find_duplicate(self.app.lib, p.title, p.doi)
+            if p.duplicate:
+                self._row(item)
+                continue
+            try:
+                pid = importer.commit(p, self.app.lib)
+            except (importer.ImportError_, OSError) as e:
+                problems.append(f"{p.title}: {e}")
+                continue
+            self._mark_saved(item, pid)
+            saved += 1
+        if problems:
+            messagebox.showwarning("Some papers were not saved", "\n".join(problems), parent=self)
+        self._after_save(f"Added {saved} paper{'' if saved == 1 else 's'}")
+
+    def _after_save(self, text):
+        app = self.app
+        app.refresh_sidebar()
+        app.update_status()
+        app.fill_links()
+        self.cat_box.config(values=[c for c, _ in app.lib.categories()])
+        if self._last_saved and all(i["state"] == "saved" for i in self.items):
+            pid = self._last_saved
+            app.close_add_view(go_back=False)
+            app.goto_paper(pid)
+            app.status_var.set(text)
+            return
+        self._update_save_all()
+        if self.pending is None:
+            self._pick_next()
+        else:
+            self._render_suggestions(self.pending)
+        left = sum(i["state"] != "saved" for i in self.items)
+        self.status.set(f"✓ {text} — {left} left\n" + self.status.get())
+
+    def discard(self):
+        with self._lock:
+            self._closed = True
+            left = [i["pending"] for i in self.items if i["pending"]]
+        for p in left:
+            importer.discard(p)
+        self.pending = None
+        if self._drop is not None:
+            self._drop.close()
+            self._drop = None
 
 
 class DiscoverView(ttk.Frame):
@@ -2295,6 +2853,45 @@ class DiscoverView(ttk.Frame):
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(150, poll)
+
+
+class LinksDialog(tk.Toplevel):
+    """Correct or add a paper's project page and GitHub links."""
+
+    def __init__(self, app, pid):
+        super().__init__(app)
+        self.app, self.pid = app, pid
+        p = app.lib.get_paper(pid)
+        self.title("Links")
+        self.transient(app.winfo_toplevel())
+        frm = ttk.Frame(self, padding=16); frm.pack(fill="both", expand=True)
+        self.vars = {}
+        for row, (kind, label) in enumerate((("page", "Project page"), ("code", "GitHub"))):
+            self.vars[kind] = tk.StringVar(value=p[f"{kind}_url"] or "")
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            ent = ttk.Entry(frm, textvariable=self.vars[kind], width=56)
+            ent.grid(row=row, column=1, sticky="we", padx=(10, 0), pady=4)
+            ent.bind("<Return>", lambda e: self._save())
+            if row == 0:
+                ent.focus_set()
+        self.note = tk.StringVar(value="Leave empty to remove. Links you edit here are never "
+                                       "changed automatically.")
+        ttk.Label(frm, textvariable=self.note, style="Detail.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(6, 10))
+        btns = ttk.Frame(frm); btns.grid(row=3, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save", command=self._save, style="Accent.TButton").pack(side="left")
+        self.bind("<Escape>", lambda e: self.destroy())
+        frm.columnconfigure(1, weight=1)
+
+    def _save(self):
+        urls = {k: links.clean(v.get()) for k, v in self.vars.items()}
+        if any(v.get().strip() and not urls[k] for k, v in self.vars.items()):
+            self.note.set("⚠ That is not a web address.")
+            return
+        self.app.lib.set_links_by_hand(self.pid, urls["page"], urls["code"])
+        self.app._links_found(self.pid)
+        self.destroy()
 
 
 class RelationDialog(tk.Toplevel):

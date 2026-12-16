@@ -112,6 +112,7 @@ class ReaderView(ttk.Frame):
 
         self.chat = self._build_chat(self.split)
         self.split.add(self.chat, weight=2)
+        self._build_grip()
         self._chat_shown = app.lib.get_meta("reader_chat", "1") != "0"
         if not self._chat_shown:
             self.split.forget(self.chat)
@@ -648,7 +649,63 @@ class ReaderView(ttk.Frame):
         self.split.update_idletasks()
         w = self.split.winfo_width()
         if w > 600:
-            self.split.sashpos(0, max(360, w - max(340, min(460, w * 2 // 5))))
+            try:
+                want = int(self.app.lib.get_meta("reader_chat_w", "0") or 0)
+            except ValueError:
+                want = 0
+            self._set_chat_width(want or max(340, min(460, w * 2 // 5)))
+
+    CHAT_MIN, PDF_MIN = 320, 360
+
+    def _set_chat_width(self, want):
+        w = self.split.winfo_width()
+        self.split.sashpos(0, max(self.PDF_MIN, w - max(self.CHAT_MIN, want)))
+
+    def _build_grip(self):
+        """Drag handle on the Claude panel's left edge (the sash itself is only 1 px wide)."""
+        g = tk.Frame(self.chat, bg=P["panel"], cursor="sb_h_double_arrow")
+        g.place(x=0, y=0, width=8, relheight=1)
+        g.lift()
+        line = tk.Frame(g, bg=P["accent"], cursor="sb_h_double_arrow")
+        self._gripping = False
+
+        def lit(on):
+            if on:
+                line.place(x=0, y=0, width=3, relheight=1)
+            elif not self._gripping:
+                line.place_forget()
+
+        def press(_e):
+            self._gripping = True
+            lit(True)
+
+        def drag(e):
+            right = self.split.winfo_rootx() + self.split.winfo_width()
+            self._set_chat_width(right - e.x_root)
+
+        def release(_e):
+            self._gripping = False
+            lit(False)
+            self.app.lib.set_meta("reader_chat_w", str(
+                self.split.winfo_width() - self.split.sashpos(0)))
+            self.app.lib.conn.commit()
+
+        def reset(_e):
+            self.app.lib.set_meta("reader_chat_w", "0")
+            self.app.lib.conn.commit()
+            self._place_sash()
+
+        def leave(e):                    # moving onto the line itself is not leaving
+            if g.winfo_containing(e.x_root, e.y_root) not in (g, line):
+                lit(False)
+
+        g.bind("<Enter>", lambda e: lit(True))
+        for w in (g, line):
+            w.bind("<Leave>", leave)
+            w.bind("<ButtonPress-1>", press)
+            w.bind("<B1-Motion>", drag)
+            w.bind("<ButtonRelease-1>", release)
+            w.bind("<Double-ButtonRelease-1>", lambda e: (release(e), reset(e)))
 
     def toggle_chat(self):
         self._chat_shown = not self._chat_shown
@@ -676,15 +733,24 @@ class ReaderView(ttk.Frame):
                     ).pack(side="right", padx=(0, 4))
 
         quick = tk.Frame(f, bg=P["panel"]); quick.pack(fill="x", padx=12, pady=(0, 6))
+        ask, show = tk.Frame(quick, bg=P["panel"]), tk.Frame(quick, bg=P["panel"])
         for label, q in QUICK:
-            RoundButton(quick, label, command=lambda q=q: self.ask(q), bg=P["panel"],
+            RoundButton(ask, label, command=lambda q=q: self.ask(q), bg=P["panel"],
                         height=24, padx=9, font=theme.F["small"]).pack(side="left", padx=(0, 4))
-        RoundButton(quick, "This page", bg=P["panel"], height=24, padx=9, font=theme.F["small"],
+        RoundButton(show, "This page", bg=P["panel"], height=24, padx=9, font=theme.F["small"],
                     tooltip="Sends an image of the page you are looking at",
                     command=self._ask_page).pack(side="left")
-        RoundButton(quick, "This view", bg=P["panel"], height=24, padx=9, font=theme.F["small"],
+        RoundButton(show, "This view", bg=P["panel"], height=24, padx=9, font=theme.F["small"],
                     tooltip="Sends what is on screen — pinch into a figure first",
                     command=self._ask_view).pack(side="left", padx=(4, 0))
+        ask.grid(row=0, column=0, sticky="w")
+
+        def flow(e):                     # narrow panel: second group on its own row
+            if e.width >= ask.winfo_reqwidth() + show.winfo_reqwidth():
+                show.grid(row=0, column=1, sticky="w", pady=0)
+            else:
+                show.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        quick.bind("<Configure>", flow)
 
         self._bottom = bottom = tk.Frame(f, bg=P["panel"])
         bottom.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
@@ -704,6 +770,7 @@ class ReaderView(ttk.Frame):
         self.note = tk.Label(f, text="", bg=P["panel"], fg=P["muted"], font=theme.F["small"],
                              anchor="w", justify="left")
         self.note.pack(side="bottom", fill="x", padx=12)
+        self.note.bind("<Configure>", lambda e: self.note.configure(wraplength=e.width - 4))
 
         body = tk.Frame(f, bg=P["panel"]); body.pack(fill="both", expand=True, padx=12)
         self.log = tk.Text(body, wrap="word", padx=10, pady=8, state="disabled",

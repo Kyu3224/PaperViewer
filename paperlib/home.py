@@ -136,7 +136,7 @@ class HomeView(ttk.Frame):
                 ("✦", "Discover", f"{nworks} recent papers from {nfollow} people you follow"
                  if nfollow else "Follow researchers, see their new papers",
                  self.app.open_discover),
-                ("＋", "Add from URL", "Paste an arXiv / PDF link", self.app.add_from_url)):
+                ("＋", "Add Paper", "From a link, or drop PDF files", self.app.add_from_url)):
             self._tile(tiles, icon, title, sub, cmd)
 
         # ---- recently added ----

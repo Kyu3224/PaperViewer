@@ -13,9 +13,9 @@ never overwrites edits you've made by hand.
 
 ## What it does
 
-**Version 1.0.0** — see [CHANGELOG.md](CHANGELOG.md). The app opens on **Home**:
+**Version 1.2.0** — see [CHANGELOG.md](CHANGELOG.md). The app opens on **Home**:
 continue reading where you left off, or jump to All Papers, Discover or Add
-from URL. The sidebar shows Categories / Tags / Authors as tabs.
+Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors as tabs.
 
 
 - **Scans** every category folder under the library root and finds all PDFs.
@@ -57,6 +57,15 @@ from URL. The sidebar shows Categories / Tags / Authors as tabs.
   the most similar papers are offered as one-click choices. You confirm the
   title, folder (or type a new one) and file name before it is saved; possible
   duplicates are flagged.
+- **⇣ Add from File** — drop one or more PDFs from Finder (or click to choose
+  them). Each is identified in the background: Claude reads the first two pages
+  for title, authors, year, venue and DOI and picks a category; a verified
+  online record takes precedence and adds the citation count. Check each paper
+  and save it, or press **Save all ready**. The files are *copied* into the
+  library; the originals are left alone. Drag and drop needs
+  `pyobjc-framework-Quartz`; without it, use the file chooser. Sent to Claude
+  per paper: title, abstract, the text of the first two pages, your category
+  names and example titles (off when "Ask Claude…" is off in Settings).
 - **✨ Discover** — recent papers from researchers and groups you follow
   (ETH RSL, KAIST, MIT, Berkeley, Stanford, CMU, NVIDIA GEAR, … seeded on first
   use; add or pause anyone, or follow the authors you read most from
@@ -67,6 +76,15 @@ from URL. The sidebar shows Categories / Tags / Authors as tabs.
 - **Settings → OpenAlex API key** (optional) — OpenAlex now gives key-less
   clients only a small shared daily budget; a free personal key avoids
   "daily limit" errors when updating citations.
+- **Project page & GitHub** — the PAGE (↗) and CODE (`</>`) columns open a
+  paper's own links in the browser; also in the detail panel and right-click
+  menu. They are found in the background, once per paper, in the first two
+  pages of the PDF. For arXiv papers that still lack one, the arXiv id is sent
+  to Hugging Face's public Papers API; those results can be someone else's
+  re-implementation and carry a "?" in the detail panel. Fix or add links in
+  the detail panel (then Save) or with right-click → "Edit Links…"; edited links are never changed automatically.
+- **Show/hide the sidebar** with ◧ (next to Search) or ⌘B; a narrow strip with
+  the same button stays on the left to bring it back.
 - **Show/hide the detail panel** with ◨ Details or ⌘I; the **View** menu also
   turns individual fields (Title, Authors, DOI, Notes, …) on or off. The choice
   is remembered.
@@ -151,6 +169,9 @@ PaperLibrary/
 │   ├── metadata.py   # PDF title/author/year extraction (heuristic)
 │   ├── scanner.py    # incremental, non-destructive folder sync
 │   ├── enrich.py     # online citation lookup (OpenAlex / Semantic Scholar)
+│   ├── importer.py   # add from URL / file: identify, suggest a category, file it
+│   ├── filedrop.py   # Finder drag and drop (AppKit)
+│   ├── links.py      # project page / GitHub links (PDF, Hugging Face Papers)
 │   ├── app.py        # tkinter GUI
 │   └── config.py     # root / db path resolution
 ├── launcher.py       # entry point (source + PyInstaller)
@@ -180,7 +201,8 @@ abstract, your category names and a few example titles from each category.
 ### Reader with Claude
 
 Double-click a paper (or **Read**) to open it in the built-in reader: the PDF
-on the left, a Claude panel on the right (✦ Claude toggles it; **Preview**
+on the left, a Claude panel on the right (✦ Claude toggles it, drag its left
+edge to resize, double-click the edge to reset; **Preview**
 still opens the system viewer). Ask anything, or use Summarize /
 Contributions / Limitations / This page. Uses Claude Code if installed
 (sessions live in `~/Library/Application Support/PaperLibrary/claude-chat`),

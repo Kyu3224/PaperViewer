@@ -4,6 +4,27 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## 1.2.0 — 2026-12-16
+
+- **Add from File**: drop PDFs (several at once) on Add Paper → From File, or
+  click to choose them. Claude reads the first pages, fills in the metadata and
+  picks a category; an online match wins where there is one. Review each paper
+  or use "Save all ready". Files are copied, duplicates are flagged and left
+  out of "Save all".
+- **Add Paper**: one tile on Home, with From URL / From File inside; shows year,
+  venue and DOI under the authors.
+- **Project page and GitHub links**: PAGE and CODE columns in the paper list
+  (click to open), buttons in the detail panel and the right-click menu. Read
+  from each PDF's first two pages; arXiv papers still missing one are looked up
+  on Hugging Face Papers (marked "?", may be unofficial). Type or correct them
+  in Details (then Save) or with right-click → "Edit Links…".
+- **Details** scrolls when the window is too low to show every field; title and
+  authors give way so the link and category columns stay in view.
+- **Hide the sidebar**: ◧ next to Search, ⌘B or View → Sidebar. The choice is
+  remembered; ⌘F in the library brings it back.
+- **Resize the Claude panel** in the reader: drag its left edge; the width is
+  remembered, double-click resets it.
+
 ## 1.0.0 — 2026-12-16
 
 First versioned release.
