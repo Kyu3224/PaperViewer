@@ -4,7 +4,7 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
-## Unreleased
+## 1.4.0 — 2026-12-16
 
 - **Several categories per paper**: a main one (the folder the PDF is in) and up
   to two further ones. The sidebar lists a paper under each of them. Change them
