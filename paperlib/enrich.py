@@ -351,9 +351,16 @@ def _s2_pack(w):
 _ATOM = "{http://www.w3.org/2005/Atom}"
 
 
+# arXiv does not index these: "ti:for" matches nothing and would empty the whole query
+_ARXIV_STOP = {"a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into",
+               "is", "it", "no", "not", "of", "on", "or", "s", "such", "that", "the", "their",
+               "then", "there", "these", "they", "this", "to", "was", "will", "with"}
+
+
 def _arxiv_find(title, year, accept=None):
     for query in _queries(title):
-        words = re.findall(r"[A-Za-z0-9]+", query)[:20]
+        words = [w for w in re.findall(r"[A-Za-z0-9]+", query)
+                 if w.lower() not in _ARXIV_STOP][:20]
         if len(words) < 2:
             continue
         q = urllib.parse.quote(" AND ".join(f"ti:{w}" for w in words))

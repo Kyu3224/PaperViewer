@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS reader_state (
     updated_at REAL
 );
 
+-- references Claude suggests reading after a paper
+CREATE TABLE IF NOT EXISTS next_reads (
+    paper_id INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    picks    TEXT NOT NULL,   -- JSON [{title, authors, year, arxiv_id, role, reason}, ...]
+    at       REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category);
 CREATE INDEX IF NOT EXISTS idx_pa_author       ON paper_authors(author_id);
 CREATE INDEX IF NOT EXISTS idx_pt_tag          ON paper_tags(tag_id);
@@ -152,6 +159,17 @@ class Library:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, str(value)),
         )
+
+    def get_next_reads(self, paper_id):
+        r = self.conn.execute("SELECT picks, at FROM next_reads WHERE paper_id=?",
+                              (paper_id,)).fetchone()
+        picks = _json_or(r["picks"], []) if r else []
+        return {"picks": picks, "at": r["at"] or 0} if picks else None
+
+    def set_next_reads(self, paper_id, picks):
+        self.conn.execute("INSERT OR REPLACE INTO next_reads(paper_id, picks, at) VALUES(?,?,?)",
+                          (paper_id, json.dumps(picks, ensure_ascii=False), time.time()))
+        self.conn.commit()
 
     def get_reader_state(self, paper_id):
         r = self.conn.execute("SELECT * FROM reader_state WHERE paper_id=?",

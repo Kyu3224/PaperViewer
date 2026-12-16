@@ -12,7 +12,9 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
-from . import filedrop, links
+from . import filedrop, links, organize
+from .nextview import NextView
+from .sortview import SortView
 from .reader import ReaderView
 from .home import HomeView
 from .trash import move_to_trash
@@ -114,9 +116,12 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------
     def _build_style(self):
-        theme.apply(self.winfo_toplevel())
-        theme.enable_first_click(self.winfo_toplevel())
-        theme.enable_shortcuts_any_layout(self.winfo_toplevel())
+        top = self.winfo_toplevel()
+        theme.apply(top)
+        if not getattr(top, "_pl_hooked", False):    # once per window, not per library
+            theme.enable_first_click(top)
+            theme.enable_shortcuts_any_layout(top)
+            top._pl_hooked = True
         self.P = theme.P
 
     def _build_header(self, parent):
@@ -182,6 +187,8 @@ class App(ttk.Frame):
         self._add_view = None
         self._reader_view = None
         self._home_view = None
+        self._sort_view = None
+        self._next_view = None
         self._view = "library"
         self._add_return = "library"
         libview = ttk.Frame(mid); libview.pack(fill="both", expand=True)
@@ -389,6 +396,11 @@ class App(ttk.Frame):
         rel = section("related")
         rel_hdr = ttk.Frame(rel, style="Panel.TFrame"); rel_hdr.pack(fill="x", pady=(0, 3))
         ttk.Label(rel_hdr, text="RELATED PAPERS", style="Section.TLabel").pack(side="left")
+        RoundButton(rel_hdr, "✦ Read next", bg=self.P["panel"], height=24, padx=9,
+                    font=theme.F["small"],
+                    command=lambda: self.current_id and self.open_next(self.current_id),
+                    tooltip="Claude picks papers worth reading from this paper's references"
+                    ).pack(side="right", padx=(4, 0))
         RoundButton(rel_hdr, "+ Link", command=self.add_relation_dialog, bg=self.P["panel"],
                     height=24, padx=9, font=theme.F["small"]).pack(side="right")
         self.rel_list = tk.Listbox(rel, height=4, activestyle="none")
@@ -529,6 +541,10 @@ class App(ttk.Frame):
                                  command=self._toggle_section)
         menubar.add_cascade(label="View", menu=view)
         settings = tk.Menu(menubar, tearoff=0)
+        settings.add_command(label="Change Papers Folder…", command=self.change_folder)
+        settings.add_command(label="Sort Loose PDFs into Categories…", command=self.sort_loose)
+        settings.add_command(label="Undo Last Sort…", command=self.undo_sort)
+        settings.add_separator()
         settings.add_command(label="OpenAlex API key…", command=self.set_openalex_key)
         settings.add_separator()
         self._claude_on = tk.BooleanVar(value=claude_suggest.enabled())
@@ -1055,6 +1071,36 @@ class App(ttk.Frame):
         self._reader_view = ReaderView(self._mid, self, p)
         self._show_view("reader")
 
+    def open_next(self, pid):
+        """Papers to read after this one, picked by Claude from its references."""
+        p = self.lib.get_paper(pid)
+        if not p or not os.path.exists(p["abspath"]):
+            messagebox.showwarning("Not found", "The PDF file is missing on disk.")
+            return
+        back = self._view if self._view in ("home", "reader") else "library"
+        if back == "reader":
+            rv = self._reader_view
+            if rv.session is not None and rv.session.busy:
+                rv.note.config(text="Claude is still answering: wait, or press Stop first.")
+                return
+            before = self._reader_return          # where Back in the reader led
+            back = ("reader", "library" if before == "next" else before)
+        if self._next_view is not None:
+            self._next_view.destroy()
+        self._next_view = NextView(self._mid, self, p, back)
+        self._show_view("next")
+
+    def close_next_view(self):
+        v, self._next_view = self._next_view, None
+        if v is None:
+            return
+        if isinstance(v.back, tuple):
+            self.open_reader(v.paper["id"])
+            self._reader_return = v.back[1]
+        if self._view != "reader":
+            self.open_home() if v.back == "home" else self._show_view("library")
+        v.destroy()
+
     def close_reader(self):
         if self._reader_view is None:
             return
@@ -1067,6 +1113,8 @@ class App(ttk.Frame):
             self._show_view("discover")
         elif back == "add" and self._add_view is not None:
             self._show_view("add")
+        elif back == "next" and self._next_view is not None:
+            self._show_view("next")
         else:
             self._show_view("library")
 
@@ -1145,6 +1193,7 @@ class App(ttk.Frame):
         fav = paper.get("favorite")
         m = tk.Menu(self, tearoff=0)
         m.add_command(label="Read", command=lambda: self._open_row(pid))
+        m.add_command(label="✦ Read Next (from References)…", command=lambda: self.open_next(pid))
         m.add_command(label="Open in Preview", command=self.open_current_external)
         m.add_command(label="Show in Finder", command=self.reveal_current)
         for key, label in (("page_url", "Open Project Page"), ("code_url", "Open GitHub")):
@@ -1185,8 +1234,108 @@ class App(ttk.Frame):
             + (f"  ·  ☁ {self._cloud_count} in iCloud only"
                if getattr(self, "_cloud_count", 0) else ""))
 
-    def rescan(self):
-        """Scan in a worker thread; marshal progress to Tk through a queue."""
+    # ---- papers folder + sorting loose PDFs ----
+    def change_folder(self):
+        from tkinter import filedialog
+        if getattr(self, "_scanning", False) or getattr(self, "_enriching", False):
+            messagebox.showinfo("Busy", "Wait until the current scan or update has finished.")
+            return
+        old = self.lib.root
+        new = filedialog.askdirectory(title="Choose your papers folder", initialdir=old,
+                                      mustexist=True)
+        if not new:
+            return
+        new = os.path.abspath(new)
+        problem = folder_problem(new, old)
+        if problem:
+            messagebox.showwarning("Cannot use this folder", problem)
+            return
+        sort = ask_sort(new)
+        if sort is None:
+            return
+        try:
+            if self._view in ("reader", "add"):
+                self.open_home()                     # saves the reading position, drops downloads
+            config.set_library_root(new)
+            settings = self.lib
+            app = open_library(self.winfo_toplevel(), new, settings_from=settings)
+        except Exception as e:
+            config.set_library_root(old)
+            messagebox.showerror("Could not open the folder", str(e))
+            return
+        self._link_again = True                      # stops this library's link search
+        self.destroy()
+        settings.close()
+        app.after(300, lambda: app.first_look(sort))
+
+    def first_look(self, sort):
+        """Index a folder that was just chosen, then sort its loose PDFs if asked to."""
+        def scanned(res):
+            self.open_home()
+            if sort:
+                self.sort_loose(ask=False)
+            else:
+                self.status_var.set(f"{res['total']} papers in {self.lib.root}")
+        self.rescan(on_done=scanned)
+
+    def sort_loose(self, ask=True):
+        if self._sort_view is not None:              # a plan is open: go back to it
+            self._show_view("sort")
+            return
+        paths = organize.loose_pdfs(self.lib.root)
+        if not paths:
+            messagebox.showinfo("Nothing to sort", "Every PDF is already in a category folder.\n\n"
+                                f"PDFs placed directly in\n{self.lib.root}\ncan be sorted here.")
+            return
+        if claude_suggest.backend() is None:
+            messagebox.showinfo("Claude is needed", NEEDS_CLAUDE)
+            return
+        if ask and not messagebox.askokcancel("Sort loose PDFs?", SORT_TEXT.format(n=len(paths))):
+            return
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
+        self._sort_view = SortView(self._mid, self, paths)
+        self._show_view("sort")
+
+    def close_sort_view(self):
+        if self._sort_view is not None:
+            self._sort_view.destroy()
+            self._sort_view = None
+        self.open_home()
+
+    def sorted_done(self, moved, problems):
+        self.close_sort_view()
+
+        def scanned(_res):
+            self.side.select("all", notify=True)
+            self.refresh_sidebar()
+            text = (f"{moved} files moved into category folders.\n\n"
+                    "Settings → Undo Last Sort puts them back. “⬇ Update citations” fills in "
+                    "verified titles, authors and citation counts.")
+            if problems:
+                text += "\n\nNot moved:\n" + "\n".join(problems[:10])
+            messagebox.showinfo("Sorted", text)
+        self.rescan(on_done=scanned)
+
+    def undo_sort(self):
+        log = organize.last_sort(self.lib)
+        if not log or not log["moves"]:
+            messagebox.showinfo("Nothing to undo", "No sort to undo in this papers folder.")
+            return
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(log["at"]))
+        if not messagebox.askokcancel(
+                "Undo the last sort?", f"Moves the {len(log['moves'])} files sorted on {when} back "
+                f"to\n{self.lib.root}\n\nThey then no longer appear in the library until they are "
+                "in a category folder again (their notes are kept if they return to the same one)."):
+            return
+        back, problems = organize.undo(self.lib)
+        self.rescan(on_done=lambda _res: messagebox.showinfo(
+            "Undone", f"{back} files moved back."
+            + ("\n\nNot moved:\n" + "\n".join(problems[:10]) if problems else "")))
+
+    def rescan(self, on_done=None):
+        """Scan in a worker thread; marshal progress to Tk through a queue. on_done(result)
+        replaces the summary dialog."""
         if getattr(self, "_scanning", False):
             return
         self._scanning = True
@@ -1226,7 +1375,7 @@ class App(ttk.Frame):
                         pb["value"] = done
                         lbl.config(text=f"{done}/{total}  {label[:46]}")
                     elif msg[0] == "done":
-                        self._finish_scan(win, msg[1], None)
+                        self._finish_scan(win, msg[1], None, on_done)
                         return
                     elif msg[0] == "error":
                         self._finish_scan(win, None, msg[1])
@@ -1238,7 +1387,7 @@ class App(ttk.Frame):
         threading.Thread(target=worker, daemon=True).start()
         self.after(120, poll)
 
-    def _finish_scan(self, win, res, error):
+    def _finish_scan(self, win, res, error, on_done=None):
         self._scanning = False
         try:
             win.grab_release()
@@ -1251,6 +1400,10 @@ class App(ttk.Frame):
         self.refresh_sidebar()
         self.reload_list(select_id=self.current_id)
         self.fill_links()
+        self.update_status()
+        if on_done:
+            on_done(res)
+            return
         messagebox.showinfo(
             "Scan complete",
             f"Total {res['total']} PDFs\nAdded {res['added']} · "
@@ -1488,7 +1641,8 @@ class App(ttk.Frame):
             self._reader_view = None
         views = {"library": self._libview, "discover": self._discover_view,
                  "add": self._add_view, "reader": self._reader_view,
-                 "home": self._home_view}
+                 "home": self._home_view, "sort": self._sort_view,
+                 "next": self._next_view}
         for n, v in views.items():
             if n != name and v is not None and v.winfo_manager():
                 v.pack_forget()
@@ -1534,6 +1688,9 @@ class App(ttk.Frame):
             return
         if self._add_return == "discover":
             self.open_discover()
+        elif self._add_return == "next" and self._next_view is not None:
+            self._next_view.refresh()
+            self._show_view("next")
         else:
             self.side.select(self._last_lib_side)
             self._show_view("library")
@@ -1969,9 +2126,13 @@ class AddPaperView(ttk.Frame):
 
     def _saved(self, pid, p):
         self.pending = None
-        self.app.close_add_view(go_back=False)
+        to_next = self.app._add_return == "next" and self.app._next_view is not None
+        self.app.close_add_view(go_back=to_next)
         self.app.refresh_sidebar()
-        self.app.goto_paper(pid)
+        if to_next:                              # back to the list of suggestions
+            self.app.reload_list()
+        else:
+            self.app.goto_paper(pid)
         self.app.update_status()
         self.app.status_var.set(f"Added to {p.category}/")
         self.app.fill_links()
@@ -3192,6 +3353,72 @@ class ReferencesWindow(tk.Toplevel):
                 parent=self)
 
 
+SORT_TEXT = ("{n} PDFs are directly in this folder, not in a category folder, so they would not "
+             "show up in the library.\n\nSort them? Claude reads each title and the first lines, "
+             "suggests categories, and you review the plan before any file moves.")
+NEEDS_CLAUDE = ("Sorting needs Claude: install Claude Code and sign in, or add a key in "
+                "Settings → Claude API key.\n\nYou can also make category folders in Finder, move "
+                "the PDFs there and press ↻ Rescan.")
+
+
+def folder_problem(new, old):
+    """Why `new` cannot become the papers folder, or None."""
+    a, b = os.path.realpath(new), os.path.realpath(old)
+    if a == b:
+        return "That is already your papers folder."
+    if a in ("/", "/Users", os.path.realpath(os.path.expanduser("~"))):
+        return "Choose a folder made for papers, not your whole home folder or disk."
+    if a.startswith(b + os.sep) and os.path.isdir(b):
+        return f"It is inside your current papers folder:\n{old}"
+    if not os.access(new, os.W_OK | os.R_OK):
+        return "PaperLibrary may not read and write there."
+    return None
+
+
+def ask_sort(root):
+    """Loose PDFs in a newly chosen folder: True = sort them, False = don't, None = cancel."""
+    n = len(organize.loose_pdfs(root))
+    if not n:
+        return False
+    if claude_suggest.backend() is None:
+        messagebox.showinfo("PDFs without a category", f"{n} PDFs are in no category folder and "
+                            f"will not show up.\n\n{NEEDS_CLAUDE}")
+        return False
+    return messagebox.askyesnocancel(
+        "Sort these papers?", SORT_TEXT.format(n=n) + "\n\nYes: open the folder and sort.\n"
+        "No: open the folder without sorting.")
+
+
+# view settings that should not change with the papers folder
+_SHARED = ("claude_lang", "detail_hidden", "detail_shown", "side_shown", "side_tab", "reader_chat",
+           "reader_chat_w", "discover_seeded", "discover_show", "discover_period",
+           "discover_follow_hidden", "discover_open_groups")
+
+
+def open_library(win, root_dir, settings_from=None):
+    """Show the library of `root_dir` in the window; a new one takes over settings and follows."""
+    dbp = config.db_path(root_dir)
+    fresh = not os.path.exists(dbp)
+    lib = db.Library(dbp, root_dir)
+    if fresh and settings_from is not None:
+        for key in _SHARED:
+            value = settings_from.get_meta(key)
+            if value is not None:
+                lib.set_meta(key, value)
+        discover.init(settings_from)
+        discover.init(lib)
+        lib.conn.execute("DELETE FROM discover_follow")
+        for f in discover.follows(settings_from):
+            lib.conn.execute("INSERT OR IGNORE INTO discover_follow(name, grp, enabled, scholar_id, "
+                             "affiliation) VALUES(?,?,?,?,?)",
+                             (f["name"], f["grp"], f["enabled"], f["scholar_id"],
+                              f["affiliation"]))
+        lib.conn.commit()
+    win.title(f"PaperLibrary — {root_dir}")
+    win._pl_app = App(win, lib)
+    return win._pl_app
+
+
 def main():
     from tkinter import filedialog
 
@@ -3203,30 +3430,30 @@ def main():
     if not root_dir or not os.path.isdir(root_dir):
         messagebox.showinfo(
             "Choose your papers folder",
-            "Select the folder that contains your category sub-folders of PDFs.")
+            "Select the folder with your papers: PDFs in category sub-folders, or just PDFs "
+            "(Claude can sort them into categories).")
         root_dir = filedialog.askdirectory(title="Choose your papers folder")
         if not root_dir:
             win.destroy()
             return
         config.set_library_root(root_dir)
 
-    dbp = config.db_path()
-    lib = db.Library(dbp, root_dir)
-
     win.deiconify()
-    win.title(f"PaperLibrary — {root_dir}")
     win.geometry("1180x720")
-    app = App(win, lib)
+    app = open_library(win, root_dir)
 
-    # First run with an empty DB: offer to scan immediately.
-    if lib.stats()["papers"] == 0:
-        win.after(300, lambda: app.rescan()
-                  if messagebox.askyesno(
-                      "Welcome to PaperLibrary",
-                      f"No papers indexed yet.\n\nScan\n{root_dir}\nfor PDFs now?")
-                  else None)
+    # First run with an empty DB: offer to sort loose PDFs, else to scan.
+    if app.lib.stats()["papers"] == 0:
+        if organize.loose_pdfs(root_dir):
+            win.after(300, lambda: app.first_look(bool(ask_sort(root_dir))))
+        else:
+            win.after(300, lambda: app.rescan()
+                      if messagebox.askyesno(
+                          "Welcome to PaperLibrary",
+                          f"No papers indexed yet.\n\nScan\n{root_dir}\nfor PDFs now?")
+                      else None)
 
-    win.protocol("WM_DELETE_WINDOW", lambda: (lib.close(), win.destroy()))
+    win.protocol("WM_DELETE_WINDOW", lambda: (win._pl_app.lib.close(), win.destroy()))
     win.mainloop()
 
 

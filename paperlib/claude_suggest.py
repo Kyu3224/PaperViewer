@@ -170,7 +170,7 @@ def _finish(out, existing):
     return out
 
 
-def _via_claude_code(prompt, existing, schema=SCHEMA, system=None):
+def _via_claude_code(prompt, schema, system, timeout):
     exe = claude_code_path()
     home = os.path.expanduser("~")
     env = dict(os.environ)
@@ -179,13 +179,13 @@ def _via_claude_code(prompt, existing, schema=SCHEMA, system=None):
                                    env.get("PATH", "")])
     cmd = [exe, "-p", "--output-format", "json", "--json-schema", json.dumps(schema),
            "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-           "--effort", "low", "--system-prompt", system or SYSTEM]
+           "--effort", "low", "--system-prompt", system]
     with tempfile.TemporaryDirectory(prefix="paperlib_claude_") as cwd:   # no project context
         try:
             r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                               timeout=120, cwd=cwd, env=env)
+                               timeout=timeout, cwd=cwd, env=env)
         except subprocess.TimeoutExpired as e:
-            raise ClaudeUnavailable("Claude Code did not answer within 2 minutes.") from e
+            raise ClaudeUnavailable(f"Claude Code did not answer within {timeout // 60} minutes.") from e
         except OSError as e:
             raise ClaudeUnavailable(f"Could not run Claude Code: {e}") from e
     try:
@@ -202,7 +202,7 @@ def _via_claude_code(prompt, existing, schema=SCHEMA, system=None):
             out = json.loads(data.get("result") or "")
         except ValueError as e:
             raise ClaudeUnavailable("Claude Code returned an unreadable answer.") from e
-    return _finish(out, existing)
+    return out
 
 
 def _clean_meta(m):
@@ -226,18 +226,23 @@ def suggest(lib, title, abstract=None, page_text=None):
     if page_text:
         prompt += f"\n\n<first_page_text>\n{page_text[:6000]}\n</first_page_text>"
         schema, system = SCHEMA_WITH_META, SYSTEM + META_INSTRUCTIONS
+    out = _finish(ask(prompt, schema, system), existing)
+    out["via"] = "Claude Code" if backend() == "code" else "Claude API"
+    out["metadata"] = _clean_meta(out.get("metadata"))
+    return out
+
+
+def ask(prompt, schema, system, timeout=120):
+    """One question to Claude, answered as a dict that follows `schema`."""
     if backend() == "code":
-        out = _via_claude_code(prompt, existing, schema, system)
-        out["via"] = "Claude Code"
-        out["metadata"] = _clean_meta(out.get("metadata"))
-        return out
+        return _via_claude_code(prompt, schema, system, timeout)
     if not api_key():
         raise ClaudeUnavailable("Claude Code is not installed and no API key is set.")
     anthropic, client = _client()
     try:
         resp = client.beta.messages.create(
             model=MODEL,
-            max_tokens=4000,
+            max_tokens=4000 if timeout <= 120 else 16000,
             system=system,
             messages=[{"role": "user", "content": prompt}],
             output_config={"effort": "low",
@@ -256,13 +261,9 @@ def suggest(lib, title, abstract=None, page_text=None):
     except anthropic.APIConnectionError as e:
         raise ClaudeUnavailable("Could not reach the Claude API.") from e
     if resp.stop_reason == "refusal":
-        raise ClaudeUnavailable("Claude declined to classify this paper.")
+        raise ClaudeUnavailable("Claude declined to answer.")
     text = next((b.text for b in resp.content if b.type == "text"), "")
     try:
-        out = json.loads(text)
+        return json.loads(text)
     except ValueError as e:
         raise ClaudeUnavailable("Claude returned an unreadable answer.") from e
-    out = _finish(out, existing)
-    out["via"] = "Claude API"
-    out["metadata"] = _clean_meta(out.get("metadata"))
-    return out

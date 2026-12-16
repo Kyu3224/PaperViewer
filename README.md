@@ -24,6 +24,16 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
     else a cleaned-up version of the filename;
   - authors — from embedded metadata or the author line(s) under the title;
   - year, DOI, venue (arXiv detected), and an abstract snippet.
+- **Sorts loose PDFs** — Settings → **Change Papers Folder…** (or **Sort Loose
+  PDFs into Categories…**) offers to file PDFs that are in no category folder.
+  Claude gets each title, file name and the abstract or first lines, and suggests
+  folders; nothing moves until you approve the plan, and **Undo Last Sort…** puts
+  the files back. Each papers folder keeps its own notes, favorites and tags.
+- **Read next** — in the reader's Claude panel, Details or the right-click menu:
+  Claude picks the 5–8 references most worth reading after this paper and says
+  why. It gets the paper's text, its reference list and your library's titles;
+  picks that are not in the PDF's reference list are dropped. **+ Add** finds the
+  PDF on arXiv, or opens the paper's web page. Results are kept per paper.
 - **Browse & sort** — pick a category, **author**, or tag (or "All") on the left;
   the paper table sorts alphabetically by title by default. Click any column
   header (Title, Authors, Year, **Cites**, Category) to sort by it.
@@ -117,7 +127,8 @@ the release notes give the minimum macOS version.
 
 The app is not notarized by Apple, so macOS blocks it the first time: open it
 once, then **System Settings → Privacy & Security → Open Anyway**. On first
-launch it asks for your papers folder (one sub-folder per category).
+launch it asks for your papers folder (one sub-folder per category, or just
+PDFs for Claude to sort).
 
 ## Run it (from source — easiest)
 

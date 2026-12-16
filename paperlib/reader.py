@@ -737,6 +737,10 @@ class ReaderView(ttk.Frame):
         for label, q in QUICK:
             RoundButton(ask, label, command=lambda q=q: self.ask(q), bg=P["panel"],
                         height=24, padx=9, font=theme.F["small"]).pack(side="left", padx=(0, 4))
+        RoundButton(ask, "Read next", command=lambda: self.app.open_next(self.pid), bg=P["panel"],
+                    height=24, padx=9, font=theme.F["small"],
+                    tooltip="Claude picks papers worth reading from this paper's references"
+                    ).pack(side="left", padx=(0, 4))
         RoundButton(show, "This page", bg=P["panel"], height=24, padx=9, font=theme.F["small"],
                     tooltip="Sends an image of the page you are looking at",
                     command=self._ask_page).pack(side="left")
@@ -755,12 +759,12 @@ class ReaderView(ttk.Frame):
         self._bottom = bottom = tk.Frame(f, bg=P["panel"])
         bottom.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
         self.input = tk.Text(bottom, height=3, wrap="word", padx=8, pady=6, undo=True)
-        self.input.pack(side="left", fill="x", expand=True)
         self.input.bind("<Return>", self._on_return)
         self.input.bind("<FocusIn>", lambda e: self.native and self.native.focus_tk(), add="+")
         self.send_btn = RoundButton(bottom, "Send", command=self._send_typed, kind="accent",
                                     bg=P["panel"], height=30, padx=12)
-        self.send_btn.pack(side="left", padx=(6, 0), anchor="s")
+        self.send_btn.pack(side="right", padx=(6, 0), anchor="s")     # first: never squeezed out
+        self.input.pack(side="left", fill="x", expand=True)
         self.attach_row = tk.Frame(f, bg=P["panel"])
         self.attach_lbl = tk.Label(self.attach_row, text="", bg=P["panel"], fg=P["accent"],
                                    font=theme.F["small"], anchor="w")

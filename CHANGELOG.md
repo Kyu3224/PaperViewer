@@ -4,6 +4,22 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## 1.3.0 — 2026-12-16
+
+- **Change the papers folder**: Settings → Change Papers Folder…. Every folder
+  has its own library, so notes, favorites and tags are back when you return to
+  it; a folder that was moved or renamed keeps its library.
+- **Sort loose PDFs**: when the chosen folder has PDFs outside any category
+  folder, Claude can suggest categories and file them. You review and change the
+  plan before any file moves. Also under Settings → Sort Loose PDFs into
+  Categories…, with Settings → Undo Last Sort….
+- **Read next**: Claude picks the references most worth reading from the paper
+  you are in and says why. Every title is checked against the PDF's own
+  reference list; add a pick to the library with one click. In the reader's
+  Claude panel, in Details and in the right-click menu.
+- Titles with words like "for" or "the" are found on arXiv again; the Send
+  button no longer disappears when the Claude panel is narrow.
+
 ## 1.2.0 — 2026-12-16
 
 - **Add from File**: drop PDFs (several at once) on Add Paper → From File, or
