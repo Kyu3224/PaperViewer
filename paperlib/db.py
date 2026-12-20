@@ -112,6 +112,20 @@ CREATE TABLE IF NOT EXISTS next_reads (
     at       REAL
 );
 
+-- Lists of papers you put together (a project, a talk), apart from the folders.
+CREATE TABLE IF NOT EXISTS collections (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT UNIQUE NOT NULL COLLATE NOCASE,
+    created_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS collection_papers (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    paper_id      INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    added_at      REAL,
+    PRIMARY KEY (collection_id, paper_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category);
 CREATE INDEX IF NOT EXISTS idx_pa_author       ON paper_authors(author_id);
 CREATE INDEX IF NOT EXISTS idx_pt_tag          ON paper_tags(tag_id);
@@ -163,6 +177,14 @@ class Library:
                           ("links_user", "INTEGER DEFAULT 0")):
             if col not in have:
                 self.conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {decl}")
+        if "color" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(collections)")}:
+            self.conn.execute("ALTER TABLE collections ADD COLUMN color TEXT")
+        from .theme import COLLECTION_COLORS
+        blank = [r["id"] for r in self.conn.execute(
+            "SELECT id FROM collections WHERE color IS NULL ORDER BY id")]
+        for k, cid in enumerate(blank):          # made before collections had colors
+            self.conn.execute("UPDATE collections SET color=? WHERE id=?",
+                              (COLLECTION_COLORS[k % len(COLLECTION_COLORS)][1], cid))
 
     def close(self):
         self.conn.close()
@@ -550,9 +572,12 @@ class Library:
         return [(r["category"], r["n"]) for r in rows]
 
     def list_papers(self, category=None, search=None, tag=None, author=None,
-                    include_missing=False, favorite=False):
+                    include_missing=False, favorite=False, collection=None):
         sql = ["SELECT * FROM papers WHERE 1=1"]
         args = []
+        if collection is not None:
+            sql.append("AND id IN (SELECT paper_id FROM collection_papers WHERE collection_id=?)")
+            args.append(collection)
         if favorite:
             sql.append("AND favorite=1")
         if not include_missing:
@@ -589,6 +614,115 @@ class Library:
         self.prune_unused_tags()
         self.conn.commit()
 
+    # ---- collections ----------------------------------------------------
+    def collections(self):
+        """[(id, name, papers, color)], by name."""
+        rows = self.conn.execute(
+            """SELECT c.id, c.name, c.color, COUNT(p.id) n FROM collections c
+               LEFT JOIN collection_papers cp ON cp.collection_id=c.id
+               LEFT JOIN papers p ON p.id=cp.paper_id AND p.missing=0
+               GROUP BY c.id ORDER BY c.name COLLATE NOCASE""").fetchall()
+        return [(r["id"], r["name"], r["n"], r["color"]) for r in rows]
+
+    def next_color(self):
+        """The collection color used least so far (the first of those)."""
+        from .theme import COLLECTION_COLORS
+        used = [r["color"] for r in self.conn.execute("SELECT color FROM collections")]
+        return min((h for _n, h in COLLECTION_COLORS), key=used.count)
+
+    def collection_id(self, name, create=True, color=None):
+        name = " ".join((name or "").split())[:200]
+        if not name:
+            return None
+        r = self.conn.execute("SELECT id FROM collections WHERE name=?", (name,)).fetchone()
+        if r or not create:
+            return r["id"] if r else None
+        color = color or self.next_color()
+        cur = self.conn.execute("INSERT INTO collections(name, created_at, color) VALUES(?,?,?)",
+                                (name, time.time(), color))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def set_collection_color(self, cid, color):
+        self.conn.execute("UPDATE collections SET color=? WHERE id=?", (color, cid))
+        self.conn.commit()
+
+    def collection_colors(self):
+        """{paper_id: [color, ...]}: the colors of the collections each paper is in."""
+        out = {}
+        for r in self.conn.execute(
+                """SELECT cp.paper_id, c.color FROM collection_papers cp
+                   JOIN collections c ON c.id=cp.collection_id
+                   ORDER BY c.name COLLATE NOCASE"""):
+            out.setdefault(r["paper_id"], []).append(r["color"] or "#8B8D98")
+        return out
+
+    def collection_name(self, cid):
+        r = self.conn.execute("SELECT name FROM collections WHERE id=?", (cid,)).fetchone()
+        return r["name"] if r else None
+
+    def rename_collection(self, cid, name):
+        """False when another collection already has that name."""
+        name = " ".join((name or "").split())[:200]
+        other = self.collection_id(name, create=False)
+        if not name or (other and other != cid):
+            return False
+        self.conn.execute("UPDATE collections SET name=? WHERE id=?", (name, cid))
+        self.conn.commit()
+        return True
+
+    def delete_collection(self, cid):
+        self.conn.execute("DELETE FROM collections WHERE id=?", (cid,))
+        self.conn.commit()
+
+    def add_to_collection(self, cid, paper_ids):
+        now = time.time()
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO collection_papers(collection_id, paper_id, added_at) "
+            "VALUES(?,?,?)", [(cid, pid, now) for pid in paper_ids])
+        self.conn.commit()
+
+    def remove_from_collection(self, cid, paper_ids):
+        self.conn.executemany("DELETE FROM collection_papers WHERE collection_id=? AND paper_id=?",
+                              [(cid, pid) for pid in paper_ids])
+        self.conn.commit()
+
+    def paper_collections(self, paper_id):
+        return [r["collection_id"] for r in self.conn.execute(
+            "SELECT collection_id FROM collection_papers WHERE paper_id=?", (paper_id,))]
+
+    def merge_papers(self, keep_id, other_id):
+        """Before `other_id` (a duplicate) is removed: give `keep_id` its tags, notes, further
+        categories, favorite, rating, links, collections and relations, where `keep_id` lacks them."""
+        keep, other = self.get_paper(keep_id), self.get_paper(other_id)
+        if not keep or not other:
+            return
+        self.set_tags(keep_id, keep["tags"] + [t for t in other["tags"] if t not in keep["tags"]])
+        notes_k, notes_o = (keep["notes"] or "").strip(), (other["notes"] or "").strip()
+        if notes_o and notes_o not in notes_k:
+            notes = notes_k + ("\n\n" if notes_k else "") + notes_o
+            self.conn.execute("UPDATE papers SET notes=? WHERE id=?", (notes, keep_id))
+        also = keep["also"] + [c for c in [other["category"]] + other["also"]
+                               if c.lower() != keep["category"].lower()]
+        self.set_also(keep_id, also)
+        self.conn.execute(
+            "UPDATE papers SET favorite=MAX(COALESCE(favorite,0),?), "
+            "rating=MAX(COALESCE(rating,0),?), page_url=COALESCE(page_url,?), "
+            "code_url=COALESCE(code_url,?), doi=COALESCE(NULLIF(doi,''),?), "
+            "year=COALESCE(year,?), venue=COALESCE(NULLIF(venue,''),?) WHERE id=?",
+            (other["favorite"] or 0, other["rating"] or 0, other["page_url"], other["code_url"],
+             other["doi"], other["year"], other["venue"], keep_id))
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_papers(collection_id, paper_id, added_at) "
+            "SELECT collection_id, ?, added_at FROM collection_papers WHERE paper_id=?",
+            (keep_id, other_id))
+        for col, oth in (("src_id", "dst_id"), ("dst_id", "src_id")):
+            self.conn.execute(
+                f"INSERT OR IGNORE INTO relations(src_id, dst_id, kind) "
+                f"SELECT {'?, dst_id' if col == 'src_id' else 'src_id, ?'}, kind FROM relations "
+                f"WHERE {col}=? AND {oth}<>?", (keep_id, other_id, keep_id))
+        self.conn.commit()
+
     def set_favorite(self, paper_id, on):
         self.conn.execute("UPDATE papers SET favorite=? WHERE id=?", (1 if on else 0, paper_id))
         self.conn.commit()
@@ -600,10 +734,23 @@ class Library:
             "AND (links_at IS NULL OR links_online_at IS NULL) ORDER BY added_at DESC").fetchall()
         return [self._row_to_paper(r) for r in rows]
 
-    def set_links(self, paper_id, page, code):
-        self.conn.execute("UPDATE papers SET page_url=?, code_url=?, links_src='', links_at=? "
+    def links_look_again(self, rules, retry):
+        """Papers still missing a link: search the PDF again once after the search got better
+        (`rules` went up), and ask online again every `retry` seconds."""
+        missing = ("COALESCE(links_user,0)=0 AND (page_url IS NULL OR code_url IS NULL "
+                   "OR COALESCE(links_src,'')<>'')")
+        if int(self.get_meta("links_rules") or 1) < rules:
+            self.conn.execute("UPDATE papers SET links_at=NULL, links_online_at=NULL WHERE " + missing)
+            self.set_meta("links_rules", rules)
+        self.conn.execute("UPDATE papers SET links_online_at=NULL WHERE links_online_at<? "
+                          "AND (page_url IS NULL OR code_url IS NULL) AND " + missing,
+                          (time.time() - retry,))
+        self.conn.commit()
+
+    def set_links(self, paper_id, page, code, src=""):
+        self.conn.execute("UPDATE papers SET page_url=?, code_url=?, links_src=?, links_at=? "
                           "WHERE id=? AND COALESCE(links_user,0)=0",
-                          (page, code, time.time(), paper_id))
+                          (page, code, src, time.time(), paper_id))
         self.conn.commit()
 
     def set_links_online(self, paper_id, page=None, code=None, src=""):

@@ -4,6 +4,41 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## 1.5.0 — 2026-12-20
+
+- **Share papers**: select papers (⌘-click, ⇧-click, ⌘A) and press **↑ Export** next
+  to Add Paper (or right-click → Export, ⌘E). They go into one `.paperlib` file with
+  the PDFs, titles, authors, categories, tags and links; your notes only if you tick
+  "Include my notes".
+- **Import** with **↓ Import** (⇧⌘O) or by double-clicking a `.paperlib` file. Papers
+  you already have (same DOI, nearly the same title, or the very same PDF) are listed
+  but not ticked; new ones are copied into the category folder they had. Papers
+  already in the library are never changed.
+- **Collections**: lists of papers for a project, a talk or a reading list, apart
+  from the folders. Make one with ＋ New Collection in the sidebar and pick its color;
+  add papers by dragging them onto it, or right-click → Add to Collection… (⌘K).
+  Each paper shows a dot in the color of every collection it is in. Right-click a
+  collection (or ⋯ next to its title) to recolor, rename, delete or export it; an
+  exported collection arrives as a collection on the other side.
+- **BibTeX**: right-click → Copy BibTeX, or the BibTeX format in the Export window,
+  for a .bib file. arXiv papers get their eprint number.
+- **Find Duplicates** (File menu): papers in the library more than once (same DOI,
+  nearly the same title, or an identical PDF). Keep This One copies the others' tags,
+  notes, collections and links over and moves their PDFs to the Trash; Not
+  Duplicates hides a group for good (a paper and its supplementary, say).
+- **More project pages and GitHub links are found**: the whole paper is read, not
+  just the first two pages, so links in footnotes, "Code availability" or at the end
+  count when the text says they are the paper's own. Links printed with a space or
+  hidden characters, behind words like "this site" or after "Page:" work too, and
+  e-mail addresses are no longer taken for web pages. Papers without an arXiv number
+  are looked up online by their exact title; the authors' own link replaces an
+  unofficial one. Papers still missing a link are searched again once, and online
+  every 30 days. Links you edited stay as they are.
+- Most-referenced works moved to View → Most-Referenced Works…; Discover is on Home
+  and in the sidebar.
+- Right-click menus work again in the paper table and the sidebar, and selecting
+  several papers no longer draws a black frame around one of them.
+
 ## 1.4.0 — 2026-12-16
 
 - **Several categories per paper**: a main one (the folder the PDF is in) and up

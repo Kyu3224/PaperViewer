@@ -12,11 +12,13 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
-from . import categories, filedrop, labs, links, organize
+from . import bibtex, categories, filedrop, labs, links, organize, share
 from .nextview import NextView
 from .sortview import SortView
 from .reader import ReaderView
 from .home import HomeView
+from .collectview import (CollectionPicker, ColorPicker, DuplicatesDialog, ExportDialog,
+                          ImportDialog, NewCollectionDialog)
 from .trash import move_to_trash
 from . import __version__
 from .theme import RoundButton, Sidebar
@@ -93,6 +95,7 @@ class App(ttk.Frame):
         self.tag_filter = None
         self.author_filter = None
         self.fav_filter = False
+        self.col_filter = None    # collection id
         self._last_lib_side = "all"
 
         self._build_style()
@@ -132,7 +135,11 @@ class App(ttk.Frame):
         btns = ttk.Frame(head); btns.pack(side="right", anchor="n", pady=(6, 0))
         left = ttk.Frame(head); left.pack(side="left", fill="x", expand=True)
         self.view_title = tk.StringVar(value="All Papers")
-        ttk.Label(left, textvariable=self.view_title, style="H1.TLabel").pack(anchor="w")
+        trow = ttk.Frame(left); trow.pack(anchor="w", fill="x")
+        ttk.Label(trow, textvariable=self.view_title, style="H1.TLabel").pack(side="left")
+        # shown only on a collection: rename / delete / export it
+        self._col_btn = RoundButton(trow, "⋯", command=self._collection_button, padx=9,
+                                    tooltip="Rename, delete or export this collection")
         self.count_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
         sub = ttk.Frame(left); sub.pack(anchor="w", fill="x")
@@ -144,10 +151,12 @@ class App(ttk.Frame):
         # enough to never be clipped.
         for text, cmd, kind, tip in (
                 ("＋ Add Paper", self.add_from_url, "accent", "Add papers from a link or PDF files"),
-                ("✦", self.open_discover, "plain", "Discover new papers"),
+                ("↑ Export", self.export_papers, "plain",
+                 "Export the selected papers to share them  (⌘E)"),
+                ("↓ Import", self.import_papers, "plain",
+                 "Import papers someone shared with you  (⇧⌘O)"),
                 ("↻", self.rescan, "plain", "Rescan folders"),
                 ("⬇", self.update_citations_all, "plain", "Update citations & metadata"),
-                ("▤", self.open_references, "plain", "Most-referenced works"),
                 ("◨", lambda: self.toggle_detail(True), "plain", "Show / hide details  (⌘I)")):
             RoundButton(btns, text, command=cmd, kind=kind, tooltip=tip,
                         padx=12 if len(text) > 2 else 9).pack(side="left", padx=3)
@@ -170,7 +179,7 @@ class App(ttk.Frame):
         ent.bind("<Escape>", lambda e: self.search_var.set(""))
         self._search_entry = ent
         self._search_hint(ent)
-        self.side = Sidebar(left, self._on_sidebar_pick)
+        self.side = Sidebar(left, self._on_sidebar_pick, on_menu=self._sidebar_menu)
         self.side.pack(fill="both", expand=True)
         outer.add(left, weight=0)
         self._left, self._side_w = left, 230
@@ -197,7 +206,11 @@ class App(ttk.Frame):
         tbl = ttk.Frame(libview, padding=(16, 0, 0, 0)); tbl.pack(fill="both", expand=True)
         cols = ("fav", "loc", "title", "authors", "year", "cites", "page", "code",
                 "category")
-        self.tree = ttk.Treeview(tbl, columns=cols, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(tbl, columns=cols, show="tree headings", selectmode="extended",
+                                 style="Papers.Treeview")
+        # tree column: dots in the colors of the paper's collections
+        self.tree.heading("#0", text="")
+        self.tree.column("#0", width=0, minwidth=0, stretch=False)
         # modest base widths (columns stretch): a wide table must not squeeze the detail panel to
         # nothing in a small window
         headings = {"fav": ("★", 30), "loc": ("", 30), "title": ("TITLE", 260),
@@ -222,15 +235,22 @@ class App(ttk.Frame):
         vsb.pack(side="right", fill="y")
         self.tree.bind("<Configure>", lambda e: self.after_idle(self._fit_columns), add="+")
         self.tree.bind("<<TreeviewSelect>>", self._on_select, add="+")
-        for seq in ("<Button-2>", "<Control-Button-1>"):       # right-click menu
+        for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):  # right-click menu (Tk 9: Button-3)
             self.tree.bind(seq, self._tree_menu)
         for seq in ("<Command-BackSpace>", "<Delete>"):         # ⌘⌫ deletes
             self.tree.bind(seq, self._tree_delete_key)
+        # several papers: ⌘-click adds or removes one, ⇧-click a range, ⌘A all (to export them)
+        self.tree.bind("<Command-Button-1>", self._tree_toggle)
+        for seq in ("<Command-a>", "<Command-A>"):
+            self.tree.bind(seq, self._tree_select_all)
         # own double-click detection: lenient timing, same row (Tk's needs a fast, motionless pair
         # and missed slower trackpad double-clicks)
         self._last_row_press = (None, 0.0)
         self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
         self.tree.bind("<ButtonRelease-1>", self._tree_release, add="+")
+        # drag papers onto a collection in the sidebar
+        self._drag = None
+        self.tree.bind("<B1-Motion>", self._tree_drag)
         self.tree.bind("<Motion>", lambda e: self.tree.configure(
             cursor="pointinghand" if self._link_at(e) else ""), add="+")
         outer.add(mid, weight=3)
@@ -251,7 +271,7 @@ class App(ttk.Frame):
         (links, category) stay in view."""
         t = self.tree
         widths = {c: t.column(c, "width") for c in t["columns"]}
-        over = sum(widths.values()) - t.winfo_width()
+        over = sum(widths.values()) + t.column("#0", "width") - t.winfo_width()
         if over <= 0 or t.winfo_width() < 50:
             return
         for c, least in (("authors", 90), ("title", 140), ("category", 90)):
@@ -540,11 +560,27 @@ class App(ttk.Frame):
     def _build_menu(self):
         top = self.winfo_toplevel()
         menubar = tk.Menu(top)
+        file = tk.Menu(menubar, tearoff=0)
+        file.add_command(label="Export Selected Papers…", command=self.export_papers,
+                         accelerator="Cmd+E")
+        file.add_command(label="Export All Papers in View…",
+                         command=lambda: self.export_papers([p["id"] for p in self.papers]))
+        file.add_command(label="Export BibTeX…", command=lambda: self.export_papers(fmt="bib"))
+        file.add_separator()
+        file.add_command(label="Import Papers…", command=self.import_papers,
+                         accelerator="Cmd+Shift+O")
+        file.add_separator()
+        file.add_command(label="New Collection…", command=self.new_collection)
+        file.add_command(label="Add Selected to Collection…", command=self.collect_selected,
+                         accelerator="Cmd+K")
+        file.add_command(label="Find Duplicates…", command=self.find_duplicates)
+        menubar.add_cascade(label="File", menu=file)
         view = tk.Menu(menubar, tearoff=0)
         view.add_checkbutton(label="Sidebar", variable=self._side_shown,
                              command=self.toggle_sidebar, accelerator="Cmd+B")
         view.add_checkbutton(label="Detail panel", variable=self._detail_shown,
                              command=self.toggle_detail, accelerator="Cmd+I")
+        view.add_command(label="Most-Referenced Works…", command=self.open_references)
         view.add_separator()
         for key, label in self.DETAIL_SECTIONS:
             view.add_checkbutton(label=label, variable=self._section_vars[key],
@@ -586,6 +622,24 @@ class App(ttk.Frame):
             top.bind_all(seq, lambda e: self.toggle_detail(e))
         for seq in ("<Command-b>", "<Command-B>"):
             top.bind_all(seq, lambda e: self.toggle_sidebar(e))
+        for seq in ("<Command-k>", "<Command-K>"):
+            top.bind_all(seq, lambda e: self.collect_selected())
+        for seq in ("<Command-e>", "<Command-E>"):
+            top.bind_all(seq, lambda e: self.export_papers())
+        top.bind_all("<Command-Shift-O>", lambda e: self.import_papers())
+        top.bind_all("<Command-Shift-o>", lambda e: self.import_papers())
+        # a .paperlib file opened from Finder; ones opened while the app was starting wait in
+        # _pl_pending_open (see main)
+        def open_docs(*paths):
+            for path in paths:
+                if str(path).lower().endswith(share.EXT):
+                    self.after(300, lambda p=str(path): self.import_papers(p))
+        try:
+            top.createcommand("::tk::mac::OpenDocument", open_docs)
+        except tk.TclError:
+            pass
+        open_docs(*getattr(top, "_pl_pending_open", ()))
+        top._pl_pending_open = []
 
     def _field(self, parent, label):
         label = re.sub(r"\s*\(.*\)$", "", label).upper()      # "AUTHORS"
@@ -690,6 +744,9 @@ class App(ttk.Frame):
                                  ("all", "♫", "All Papers", stats["papers"]),
                                  ("discover", "✦", "Discover", None),
                                  ("fav", "★", "Favorites", self.lib.favorite_count() or None)]),
+                    ("Collections", [(f"col::{cid}", "▣", name, n or None, color)
+                                     for cid, name, n, color in self.lib.collections()]
+                     + [("newcol", "＋", "New Collection", None)]),
                     ("::tabs", [("cat", "Categories"), ("tag", "Tags"), ("auth", "Authors")],
                      tab)]
         if tab == "tag":
@@ -707,10 +764,16 @@ class App(ttk.Frame):
         if self.side.selected is None:
             self.side.select("all")
 
-    def _set_filter(self, cat=ALL, tag=None, author=None, fav=False):
+    def _set_filter(self, cat=ALL, tag=None, author=None, fav=False, col=None):
         self.cat_filter, self.tag_filter, self.author_filter = cat, tag, author
-        self.fav_filter = fav
-        if fav:
+        self.fav_filter, self.col_filter = fav, col
+        if col is not None:
+            self._col_btn.pack(side="left", padx=(10, 0), pady=(4, 0))
+        else:
+            self._col_btn.pack_forget()
+        if col is not None:
+            self.view_title.set(self.lib.collection_name(col) or "Collection")
+        elif fav:
             self.view_title.set("Favorites")
         elif cat != ALL:
             self.view_title.set(cat.replace("_", " "))
@@ -738,6 +801,11 @@ class App(ttk.Frame):
         if sel == "add":
             self.add_from_url()
             return
+        if sel == "newcol":
+            self.side.select(self._last_lib_side)
+            # after the button is up: a window opened while it is down loses the release
+            self.after(250, self.new_collection)
+            return
         if self._add_view is not None:
             self.close_add_view(go_back=False)
         self._last_lib_side = sel
@@ -752,6 +820,8 @@ class App(ttk.Frame):
             self._set_filter(tag=sel[5:])
         elif sel.startswith("auth::"):
             self._set_filter(author=sel[6:])
+        elif sel.startswith("col::"):
+            self._set_filter(col=int(sel[5:]))
         else:
             return
         self.reload_list()
@@ -763,7 +833,7 @@ class App(ttk.Frame):
                   else self.search_var.get().strip() or None)
         self.papers = self.lib.list_papers(
             category=self.cat_filter, search=search, tag=self.tag_filter,
-            author=self.author_filter, favorite=self.fav_filter)
+            author=self.author_filter, favorite=self.fav_filter, collection=self.col_filter)
         self._populate_tree()
         self.update_status()
         keep = select_id or self.current_id      # keep the paper being looked at
@@ -772,10 +842,28 @@ class App(ttk.Frame):
         elif self.current_id is not None and not self.tree.exists(str(self.current_id)):
             self._clear_detail()              # selection left the view
 
+    def _dots_for(self, pid, colors):
+        cs = colors.get(pid, [])[:4]
+        return theme.dots_image(cs, master=self) if cs else ""
+
+    def _dots_width(self, colors, ids):
+        most = max((min(len(colors.get(i, [])), 4) for i in ids), default=0)
+        return theme.DOT_LEFT + most * (theme.DOT + theme.DOT_GAP) + 6 if most else 0
+
+    def _update_dots(self):
+        """Redraw the collection dots of the rows shown (after a collection changed)."""
+        colors = self.lib.collection_colors()
+        rows = self.tree.get_children()
+        for r in rows:
+            self.tree.item(r, image=self._dots_for(int(r), colors))
+        self.tree.column("#0", width=self._dots_width(colors, [int(r) for r in rows]))
+
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
         root = self.lib.root
         self._cloud_count = 0
+        colors = self.lib.collection_colors()
+        self.tree.column("#0", width=self._dots_width(colors, [p["id"] for p in self.papers]))
         for i, p in enumerate(self.papers):
             p["_loc"] = local_state(os.path.join(root, p["relpath"]))
             self._cloud_count += p["_loc"] == "cloud"
@@ -785,7 +873,7 @@ class App(ttk.Frame):
             title = p["title"] or p["filename"]
             tags = ("odd" if i % 2 else "even",) + (("missing",) if p["missing"] else ())
             cites = p["citations"] if p["citations"] is not None else ""
-            self.tree.insert("", "end", iid=str(p["id"]),
+            self.tree.insert("", "end", iid=str(p["id"]), image=self._dots_for(p["id"], colors),
                              values=("★" if p.get("favorite") else "☆",
                                      LOCAL_MARK[p["_loc"]], title, authors,
                                      p["year"] or "", cites,
@@ -840,7 +928,28 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------
     # detail editor
+    def _tree_toggle(self, e):
+        row = self.tree.identify_row(e.y)
+        if row:
+            self.tree.selection_toggle(row)
+            self.tree.focus(row)
+        self._last_row_press = (None, 0.0)
+        return "break"
+
+    def _tree_select_all(self, _e=None):
+        rows = self.tree.get_children()
+        if rows:
+            self.tree.selection_set(rows)
+        return "break"
+
+    def selected_ids(self):
+        """The papers selected in the table, in table order."""
+        return [int(r) for r in self.tree.selection()]
+
     def _tree_press(self, e):
+        if e.state & 0x9:          # ⇧ / ⌘ held: Tk's own range / toggle selection
+            self._last_row_press = (None, 0.0)
+            return
         row = self.tree.identify_row(e.y)
         region = self.tree.identify_region(e.x, e.y)
         if row and region == "cell" and self.tree.identify_column(e.x) == "#1":
@@ -865,12 +974,65 @@ class App(ttk.Frame):
             self._open_on_release = int(row)
             return
         self._last_row_press = (row, now)
-        if row and row not in self.tree.selection():
+        if not row or region != "cell":
+            return
+        sel = self.tree.selection()
+        self._drag = {"x": e.x_root, "y": e.y_root, "on": False, "target": None,
+                      "collapse": row if row in sel and len(sel) > 1 else None}
+        if row not in sel:
             # select right on press, without waiting for the class binding
             self.tree.selection_set(row)
             self.tree.focus(row)
+        elif len(sel) > 1:
+            # one of several selected: keep them all, so they can be dragged together (a click
+            # without a drag selects just this one, on release)
+            self.tree.focus(row)
+            return "break"
+
+    def _tree_drag(self, e):
+        d = self._drag
+        if not d:
+            return
+        if not d["on"]:
+            if abs(e.x_root - d["x"]) + abs(e.y_root - d["y"]) < 8:
+                return "break"
+            d["on"] = True
+            n = len(self.tree.selection())
+            top = self.winfo_toplevel()
+            # a label inside the window, not a Toplevel: a new window would take the mouse
+            d["ghost"] = tk.Label(top, text=f"▣  {n} paper{'s' * (n != 1)}", bg=self.P["accent"],
+                                  fg=self.P["on_accent"], font=theme.F["small"], padx=10, pady=4)
+            self.tree.configure(cursor="hand2")
+        top = self.winfo_toplevel()
+        d["ghost"].place(x=e.x_root - top.winfo_rootx() + 14, y=e.y_root - top.winfo_rooty() + 10)
+        d["ghost"].lift()
+        hit = self.side.item_at(e.x_root, e.y_root) if self._side_shown.get() else None
+        d["target"] = hit if hit and (hit.startswith("col::") or hit == "newcol") else None
+        self.side.set_drop(d["target"])
+        self.status_var.set("Drop on a collection to add them" if not d["target"] else
+                            "Release to add them")
+        return "break"
+
+    def _end_drag(self):
+        d, self._drag = self._drag, None
+        if d and d["on"]:
+            d["ghost"].destroy()
+            self.side.set_drop(None)
+            self.tree.configure(cursor="")
+            self.status_var.set("")
+        return d
 
     def _tree_release(self, _e):
+        d = self._end_drag()
+        if d and d["on"]:
+            ids = self.selected_ids()
+            if d["target"] == "newcol":
+                self.after(50, lambda: self.new_collection(ids))
+            elif d["target"]:
+                self.add_to_collection(int(d["target"][5:]), ids)
+            return
+        if d and d["collapse"] and self.tree.exists(d["collapse"]):
+            self.tree.selection_set(d["collapse"])
         pid, self._open_on_release = getattr(self, "_open_on_release", None), None
         if pid is not None:
             self.after(10, lambda: self._open_row(pid))
@@ -911,7 +1073,12 @@ class App(ttk.Frame):
         sel = self.tree.selection()
         if not sel:
             return
-        pid = int(sel[0])
+        if len(sel) > 1:
+            self.status_var.set(f"{len(sel)} selected  ·  right-click → Export to share them")
+        focus = self.tree.focus()
+        pid = int(focus if focus in sel else sel[0])
+        if pid == self.current_id and len(sel) > 1:
+            return
         self.load_detail(pid)
         self._apply_detail_visibility()
         p = next((x for x in self.papers if x["id"] == pid), None)
@@ -1204,10 +1371,23 @@ class App(ttk.Frame):
             self.tree.selection_set(row)
             self.tree.focus(row)
             self.load_detail(int(row))
+        sel = self.selected_ids()
+        m = tk.Menu(self, tearoff=0)
+        if len(sel) > 1:
+            m.add_command(label=f"Export {len(sel)} Papers…",
+                          command=lambda: self.export_papers(sel))
+            m.add_command(label="Copy BibTeX", command=lambda: self.copy_bibtex(sel))
+            self._collection_items(m, sel)
+            m.add_command(label="Add All to Favorites",
+                          command=lambda: [self.toggle_favorite(i, True) for i in sel])
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                m.grab_release()
+            return
         pid = int(row)
         paper = self.lib.get_paper(pid) or {}
         fav = paper.get("favorite")
-        m = tk.Menu(self, tearoff=0)
         m.add_command(label="Read", command=lambda: self._open_row(pid))
         m.add_command(label="✦ Read Next (from References)…", command=lambda: self.open_next(pid))
         m.add_command(label="Open in Preview", command=self.open_current_external)
@@ -1219,6 +1399,9 @@ class App(ttk.Frame):
         m.add_command(label="Edit Links…", command=lambda: LinksDialog(self, pid))
         m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
                       command=lambda: self.toggle_favorite(pid))
+        self._collection_items(m, [pid])
+        m.add_command(label="Copy BibTeX", command=lambda: self.copy_bibtex([pid]))
+        m.add_command(label="Export…", command=lambda: self.export_papers([pid]))
         m.add_separator()
         m.add_command(label="Delete…", command=lambda: self.delete_paper(pid))
         try:
@@ -1231,6 +1414,130 @@ class App(ttk.Frame):
         if sel:
             self.delete_paper(int(sel[0]))
         return "break"
+
+    # ---- sharing: export / import ----
+    def export_papers(self, ids=None, fmt="share"):
+        if self._view != "library" and ids is None:
+            return
+        ids = ids if ids is not None else self.selected_ids()
+        col = self.col_filter if self._view == "library" else None
+        if not ids and col is None:
+            messagebox.showinfo("Export papers", "Select the papers to export first: ⌘-click "
+                                "or ⇧-click several, ⌘A for all of them.",
+                                parent=self.winfo_toplevel())
+            return
+        ExportDialog(self, ids, col, fmt)
+
+    def copy_bibtex(self, ids):
+        papers = [p for p in (self.lib.get_paper(i) for i in ids) if p]
+        self.clipboard_clear()
+        self.clipboard_append(bibtex.bibtex(papers))
+        self.status_var.set(f"Copied BibTeX for {len(papers)} paper{'s' * (len(papers) != 1)}")
+
+    def find_duplicates(self):
+        DuplicatesDialog(self)
+
+    # ---- collections ----
+    def _collection_items(self, m, ids):
+        m.add_command(label="Add to Collection…", command=lambda: CollectionPicker(self, ids))
+        if self.col_filter is not None and self._view == "library":
+            name = self.lib.collection_name(self.col_filter) or "collection"
+            m.add_command(label=f"Remove from “{name[:40]}”",
+                          command=lambda c=self.col_filter: self.remove_from_collection(c, ids))
+
+    def collect_selected(self):
+        ids = self.selected_ids() if self._view == "library" else []
+        if not ids:
+            messagebox.showinfo("Add to Collection", "Select papers first (⌘-click or ⇧-click "
+                                "for several), then right-click → Add to Collection…  (⌘K).",
+                                parent=self.winfo_toplevel())
+            return
+        CollectionPicker(self, ids)
+
+    def new_collection(self, ids=None):
+        NewCollectionDialog(self, ids)
+
+    def _collection_made(self, cid, ids):
+        if ids:
+            self.add_to_collection(cid, ids)
+        else:
+            self.refresh_sidebar()
+            self.side.select(f"col::{cid}", notify=True)
+
+    def add_to_collection(self, cid, ids):
+        self.lib.add_to_collection(cid, ids)
+        self.refresh_sidebar()
+        self._update_dots()
+        self.status_var.set(f"Added {len(ids)} paper{'s' * (len(ids) != 1)} to "
+                            f"“{self.lib.collection_name(cid)}”")
+
+    def remove_from_collection(self, cid, ids):
+        self.lib.remove_from_collection(cid, ids)
+        self.refresh_sidebar()
+        self.reload_list()
+        self.status_var.set(f"Removed {len(ids)} from “{self.lib.collection_name(cid)}”")
+
+    def _collection_button(self):
+        if self.col_filter is None:
+            return
+        b = self._col_btn
+        e = type("E", (), {"x_root": b.winfo_rootx(), "y_root": b.winfo_rooty() + b.winfo_height()})
+        self._sidebar_menu(f"col::{self.col_filter}", e)
+
+    def _sidebar_menu(self, iid, e):
+        if not iid.startswith("col::"):
+            return
+        cid = int(iid[5:])
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Export Collection…",
+                      command=lambda: (self.side.select(iid, notify=True),
+                                       self.export_papers([])))
+        m.add_command(label="Copy BibTeX",
+                      command=lambda: self.copy_bibtex(
+                          [p["id"] for p in self.lib.list_papers(collection=cid)]))
+        m.add_separator()
+        m.add_command(label="Color…", command=lambda: ColorPicker(self, cid))
+        m.add_command(label="Rename…", command=lambda: self._rename_collection(cid))
+        m.add_command(label="Delete Collection…", command=lambda: self._delete_collection(cid))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _rename_collection(self, cid):
+        old = self.lib.collection_name(cid)
+        name = simpledialog.askstring("Rename Collection", "New name:", initialvalue=old,
+                                      parent=self.winfo_toplevel())
+        if not name or name.strip() == old:
+            return
+        if not self.lib.rename_collection(cid, name):
+            messagebox.showinfo("Rename Collection", f"There is already a collection “{name}”.",
+                                parent=self.winfo_toplevel())
+            return
+        self.refresh_sidebar()
+        if self.col_filter == cid:
+            self.view_title.set(self.lib.collection_name(cid))
+
+    def _delete_collection(self, cid):
+        name = self.lib.collection_name(cid)
+        if not messagebox.askyesno(
+                "Delete Collection", f"Delete the collection “{name}”?\n\nOnly the list goes; "
+                "the papers stay in your library.", parent=self.winfo_toplevel()):
+            return
+        self.lib.delete_collection(cid)
+        if self.col_filter == cid:
+            self.side.select("all", notify=True)
+        self.refresh_sidebar()
+        self._update_dots()
+
+    def import_papers(self, path=None):
+        from tkinter import filedialog
+        if not path:
+            path = filedialog.askopenfilename(
+                title="Import papers", parent=self.winfo_toplevel(),
+                filetypes=[("PaperLibrary export", "*" + share.EXT), ("All files", "*")])
+        if path:
+            ImportDialog(self, path)
 
     def reveal_current(self):
         if not self.current_id:
@@ -3609,6 +3916,12 @@ def main():
 
     win = tk.Tk()
     win.withdraw()
+    win._pl_pending_open = []          # .paperlib files Finder asks us to open before App exists
+    try:
+        win.createcommand("::tk::mac::OpenDocument",
+                          lambda *paths: win._pl_pending_open.extend(paths))
+    except tk.TclError:
+        pass
 
     # The frozen .app can't assume where the papers live: ask on first run.
     root_dir = config.library_root()

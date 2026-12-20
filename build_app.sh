@@ -50,6 +50,16 @@ fi
 # Opt out of App Nap (it delayed the first click after switching back).
 /usr/libexec/PlistBuddy -c "Add :NSAppSleepDisabled bool true" "$APP/Contents/Info.plist" \
     2>/dev/null || /usr/libexec/PlistBuddy -c "Set :NSAppSleepDisabled true" "$APP/Contents/Info.plist"
+# Double-clicking a .paperlib export (File → Export Papers…) opens it here, to import.
+PL="$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PL" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" \
+    -c "Add :CFBundleDocumentTypes:0 dict" \
+    -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string PaperLibrary Export" \
+    -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" \
+    -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Owner" \
+    -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" \
+    -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string paperlib" "$PL"
 # Strip detritus and ad-hoc sign while still outside iCloud.
 find "$APP" \( -name '.DS_Store' -o -name '._*' \) -delete 2>/dev/null || true
 xattr -cr "$APP" || true

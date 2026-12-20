@@ -13,7 +13,7 @@ never overwrites edits you've made by hand.
 
 ## What it does
 
-**Version 1.2.0** — see [CHANGELOG.md](CHANGELOG.md). The app opens on **Home**:
+**Version 1.5.0** — see [CHANGELOG.md](CHANGELOG.md). The app opens on **Home**:
 continue reading where you left off, or jump to All Papers, Discover or Add
 Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors as tabs.
 
@@ -44,7 +44,7 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
   matching by DOI or title. Then sort the table by the **Cites** column. Each
   paper also has a "↻ Fetch" button to update just that one. Works whenever you
   have internet; it also backfills missing year/DOI/venue when confident.
-- **Most-referenced works** — "📊 Most-referenced" builds an index of the works
+- **Most-referenced works** — View → Most-Referenced Works… builds an index of the works
   your papers *cite* (via OpenAlex's reference lists) and ranks them by **how
   many of your papers cite each one**. Identical references collapse into a
   single counted row, so you can see which papers your collection leans on most.
@@ -95,11 +95,26 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
   "daily limit" errors when updating citations.
 - **Project page & GitHub** — the PAGE (↗) and CODE (`</>`) columns open a
   paper's own links in the browser; also in the detail panel and right-click
-  menu. They are found in the background, once per paper, in the first two
-  pages of the PDF. For arXiv papers that still lack one, the arXiv id is sent
-  to Hugging Face's public Papers API; those results can be someone else's
+  menu. They are found in the background in the PDF: anywhere on the first two
+  pages, further on where the text says the link is the paper's own ("our code
+  is available at …"). For papers that still lack one, the arXiv id (or the
+  title, when the PDF has no id) is sent to Hugging Face's public Papers API,
+  again every 30 days; those results can be someone else's
   re-implementation and carry a "?" in the detail panel. Fix or add links in
   the detail panel (then Save) or with right-click → "Edit Links…"; edited links are never changed automatically.
+- **Share papers** — select papers (⌘-click / ⇧-click / ⌘A) and press **↑ Export**
+  next to Add Paper (or right-click → **Export N Papers…**, File → Export Selected Papers…, ⌘E) to write one
+  `.paperlib` file with the PDFs and their metadata. The other person imports it
+  with **↓ Import**, File → Import Papers… (⇧⌘O) or a double-click; papers they already have
+  (same DOI, nearly the same title, or an identical PDF) are flagged and not ticked.
+- **Collections** — sidebar → ＋ New Collection; drag selected papers onto a collection in
+  the sidebar (or onto ＋ New Collection), or right-click → Add to Collection… (⌘K). A collection is a list apart from the folders (a project, a talk); right-click
+  it (or ⋯ by its title) to recolor, rename, delete or export it. Papers show a dot in
+  the color of each collection they are in. An exported collection arrives as a collection.
+- **BibTeX** — right-click → Copy BibTeX, or the BibTeX format in the Export window.
+- **Find Duplicates** — File → Find Duplicates… lists papers that are in the library
+  twice (same DOI, near-identical title, identical PDF); keep one and the others' tags,
+  notes, collections and links are merged into it, their PDFs go to the Trash.
 - **Show/hide the sidebar** with ◧ (next to Search) or ⌘B; a narrow strip with
   the same button stays on the left to bring it back.
 - **Show/hide the detail panel** with ◨ Details or ⌘I; the **View** menu also

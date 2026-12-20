@@ -133,6 +133,14 @@ def apply(root, dark=None):
     s.map("Treeview", background=[("selected", P["accent"])],
           foreground=[("selected", P["on_accent"])])
     s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])   # no border
+    # no focus ring: with several rows selected clam outlined the focused one in black
+    s.layout("Treeview.Row", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Treeitem.row", {"sticky": "nswe"})]})])
+    # the paper table: the tree column holds only the collection dots (no expander room)
+    s.layout("Papers.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    s.layout("Papers.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Treeitem.image", {"side": "left", "sticky": ""}),
+        ("Treeitem.text", {"sticky": "nswe"})]})])
     s.configure("Treeview.Heading", background=P["bg"], foreground=P["muted"],
                 font=F["section"], relief="flat", borderwidth=0, padding=(6, 6))
     s.map("Treeview.Heading", background=[("active", P["bg"])],
@@ -149,6 +157,62 @@ def apply(root, dark=None):
     s.configure("Horizontal.TProgressbar", background=P["accent"], troughcolor=P["field"],
                 bordercolor=P["field"], lightcolor=P["accent"], darkcolor=P["accent"])
     return P
+
+
+# Collection colors: (name, hex), readable on the light and the dark palette.
+COLLECTION_COLORS = [("Red", "#E5484D"), ("Orange", "#F76B15"), ("Yellow", "#F5B700"),
+                     ("Green", "#30A46C"), ("Teal", "#12A594"), ("Blue", "#0090FF"),
+                     ("Purple", "#8E4EC6"), ("Pink", "#D6409F"), ("Gray", "#8B8D98")]
+DOT, DOT_GAP, DOT_LEFT = 11, 5, 10     # dot size, gap, room on the left (px)
+_dot_cache = {}
+
+
+def _png(w, h, rgba):
+    """Bytes of an RGBA PNG (rgba: bytes, w*h*4)."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    raw = b"".join(b"\0" + rgba[y * w * 4:(y + 1) * w * 4] for y in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def dots_image(colors, master=None):
+    """A PhotoImage with one round dot per color, side by side, after DOT_LEFT px of room. The
+    edges are anti-aliased (4×4 samples per pixel), so the dots look round, not stepped."""
+    key = tuple(colors)
+    img = _dot_cache.get(key)
+    if img is not None:
+        return img
+    import base64
+    n = len(colors)
+    w, h = DOT_LEFT + n * DOT + (n - 1) * DOT_GAP, DOT + 2
+    px = bytearray(w * h * 4)
+    r, ss = DOT / 2, 4
+    cover = []                       # coverage of one dot, per pixel
+    for y in range(DOT):
+        line = []
+        for x in range(DOT):
+            hit = sum(1 for sy in range(ss) for sx in range(ss)
+                      if (x + (sx + .5) / ss - r) ** 2 + (y + (sy + .5) / ss - r) ** 2 <= r * r)
+            line.append(hit / (ss * ss))
+        cover.append(line)
+    for k, col in enumerate(colors):
+        cr, cg, cb = (int(col[i:i + 2], 16) for i in (1, 3, 5))
+        x0 = DOT_LEFT + k * (DOT + DOT_GAP)
+        for y in range(DOT):
+            for x in range(DOT):
+                a = cover[y][x]
+                if a:
+                    i = ((y + 1) * w + x0 + x) * 4
+                    px[i:i + 4] = bytes((cr, cg, cb, round(a * 255)))
+    img = tk.PhotoImage(master=master, format="png",
+                        data=base64.b64encode(_png(w, h, bytes(px))))
+    _dot_cache[key] = img
+    return img
 
 
 def zebra(tree):
@@ -458,9 +522,10 @@ class Sidebar(tk.Frame):
     ROW = 30
     HEAD = 30
 
-    def __init__(self, parent, on_select, collapse=12):
+    def __init__(self, parent, on_select, collapse=12, on_menu=None):
         super().__init__(parent, bg=P["sidebar"])
         self.on_select = on_select
+        self.on_menu = on_menu              # on_menu(iid, event): right-click on an item
         self.collapse = collapse
         # yscrollincrement=1: scroll in pixels, not in 1/10-of-a-page jumps, so trackpad (and its
         # inertia) never yanks rows from under the pointer
@@ -470,6 +535,7 @@ class Sidebar(tk.Frame):
         self.sections = []
         self.selected = None
         self._hover = None
+        self._drop = None        # item papers are being dragged onto
         self._expanded = set()
         self._rows = []          # (y1, y2, kind, payload)
         self.canvas.bind("<Configure>", self._on_configure)
@@ -480,6 +546,8 @@ class Sidebar(tk.Frame):
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Double-1>", self._press)
+        for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):  # Tk 9: right = 3
+            self.canvas.bind(seq, self._menu)
         bind_scroll(self.canvas, lambda px: self.canvas.yview_scroll(px, "units"))
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-40, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(40, "units"))
@@ -522,14 +590,19 @@ class Sidebar(tk.Frame):
             shown = items
             if collapsible and title not in self._expanded and len(items) > self.collapse:
                 shown = items[:self.collapse]
-            for iid, icon, text, count in shown:
+            for iid, icon, text, count, *rest in shown:
+                color = rest[0] if rest else None
                 y1, y2 = y, y + self.ROW
                 sel = iid == self.selected
                 if sel:
                     _round_rect(c, 8, y1 + 1, w - 8, y2 - 1, 7,
                                 fill=P["side_sel"], outline="", tags=("selpill",))
-                c.create_text(22, (y1 + y2) / 2, text=icon, anchor="w",
-                              fill=P["accent"], font=F["icon"])
+                if color:                           # a collection: its color dot
+                    cy = (y1 + y2) / 2
+                    c.create_oval(24, cy - 5, 34, cy + 5, fill=color, outline="")
+                else:
+                    c.create_text(22, (y1 + y2) / 2, text=icon, anchor="w",
+                                  fill=P["accent"], font=F["icon"])
                 maxw = w - 90
                 t = text
                 fnt = self._fbold if sel else self._fbody
@@ -578,6 +651,29 @@ class Sidebar(tk.Frame):
             self._rows.append((y, y + h, "tab", (key, sx0, sx1)))
         return y + h + 4
 
+    def item_at(self, x_root, y_root):
+        """The item under a screen point, or None."""
+        c = self.canvas
+        x, y = x_root - c.winfo_rootx(), y_root - c.winfo_rooty()
+        if not (0 <= x < c.winfo_width() and 0 <= y < c.winfo_height()):
+            return None
+        y = c.canvasy(y)
+        return next((p for y1, y2, kind, p in self._rows if kind == "item" and y1 <= y < y2),
+                    None)
+
+    def set_drop(self, iid):
+        """Outline `iid` as the place a drag would drop on (None: no outline)."""
+        if iid == self._drop:
+            return
+        self._drop = iid
+        c = self.canvas
+        c.delete("droppill")
+        for y1, y2, kind, payload in self._rows:
+            if kind == "item" and payload == iid:
+                _round_rect(c, 8, y1 + 1, self._width - 8, y2 - 1, 7, fill="",
+                            outline=P["accent"], width=2, tags=("droppill",))
+                break
+
     def _draw_hover(self):
         """Hover pill only: cheap, no full redraw on every mouse move."""
         c = self.canvas
@@ -618,6 +714,12 @@ class Sidebar(tk.Frame):
     def _press(self, e):
         self._pressed = True
         self._click(e)
+
+    def _menu(self, e):
+        kind, payload = self._hit(e)
+        if kind == "item" and self.on_menu:
+            self.on_menu(payload, e)
+        return "break"
 
     def _release(self, e):
         if not self._pressed:                   # press was lost: act now
