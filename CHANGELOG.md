@@ -4,6 +4,11 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## 1.5.1 — 2026-12-20
+
+- PaperLibrary is now licensed under the **GNU AGPL-3.0** (see LICENSE), the license of
+  PyMuPDF, which it is built on. About PaperLibrary links to the source code.
+
 ## 1.5.0 — 2026-12-20
 
 - **Share papers**: select papers (⌘-click, ⇧-click, ⌘A) and press **↑ Export** next

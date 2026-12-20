@@ -272,3 +272,15 @@ Ask…, or zoom into a figure and press "This view" to send it as an image; ⌘F
 searches the paper. Without PyObjC a built-in renderer is used instead. Conversations, scroll position
 and zoom are saved per paper; "Save to notes" keeps an answer in the paper's
 Notes.
+
+## License
+
+PaperLibrary is free software under the
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0). You may use, study,
+change and share it; if you distribute it, or a changed version, or let people use
+a changed version over a network, its source code must be available to them under
+the same license.
+
+The app is built on [PyMuPDF](https://pymupdf.readthedocs.io), itself under the
+AGPL-3.0. Other bundled libraries: anthropic (Apache-2.0), certifi (MPL-2.0),
+PyObjC (MIT).

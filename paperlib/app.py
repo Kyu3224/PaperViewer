@@ -615,7 +615,9 @@ class App(ttk.Frame):
         try:                                     # macOS app menu → About PaperLibrary
             top.createcommand("tkAboutDialog", lambda: messagebox.showinfo(
                 "About PaperLibrary", f"PaperLibrary {__version__}\n\n"
-                "A local paper library with Discover and Claude.", parent=top))
+                "A local paper library with Discover and Claude.\n\n"
+                "Free software under the GNU AGPL-3.0. Source code:\n"
+                "https://github.com/Kyu3224/PaperViewer", parent=top))
         except tk.TclError:
             pass
         for seq in ("<Command-i>", "<Command-I>", "<Control-i>"):

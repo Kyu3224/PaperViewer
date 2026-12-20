@@ -36,6 +36,7 @@ APP="$TMP/image/PaperLibrary.app"
 ARCH=$(lipo -archs "$APP/Contents/MacOS/PaperLibrary" | tr ' ' '-')
 MINOS=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist")
 ln -s /Applications "$TMP/image/Applications"
+cp LICENSE "$TMP/image/LICENSE.txt"            # AGPL-3.0, travels with the app
 
 mkdir -p release
 DMG="release/PaperLibrary-$VERSION-macOS-$ARCH.dmg"
