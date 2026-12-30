@@ -31,7 +31,7 @@ MNT="$TMP/mnt"
 trap 'hdiutil detach "$MNT" -quiet 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 mkdir "$TMP/image"
-DEST="$TMP/image" ./build_app.sh
+SIGN_ID=- DEST="$TMP/image" ./build_app.sh        # the local certificate is for this Mac only
 APP="$TMP/image/PaperLibrary.app"
 ARCH=$(lipo -archs "$APP/Contents/MacOS/PaperLibrary" | tr ' ' '-')
 MINOS=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist")

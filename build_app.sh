@@ -60,12 +60,24 @@ PL="$APP/Contents/Info.plist"
     -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Owner" \
     -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" \
     -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string paperlib" "$PL"
-# Strip detritus and ad-hoc sign while still outside iCloud.
+# Strip detritus and sign while still outside iCloud. An ad-hoc signature ("-") makes every build a
+# new app to macOS, which then asks for folder access again; with a certificate named $SIGN_NAME in
+# the keychain (self-signed is enough) the permission stays. Override: SIGN_ID=… ("-" = ad-hoc).
+SIGN_NAME="PaperLibrary Local Signing"
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID=$(security find-identity -p codesigning 2>/dev/null \
+        | awk -v n="\"$SIGN_NAME\"" 'index($0, n) {print $2; exit}')
+fi
+SIGN_ID="${SIGN_ID:--}"
 find "$APP" \( -name '.DS_Store' -o -name '._*' \) -delete 2>/dev/null || true
 xattr -cr "$APP" || true
 codesign --remove-signature "$APP" 2>/dev/null || true
-codesign --force --deep -s - "$APP"
-codesign -v --strict "$APP" && echo "Signature valid."
+for try in 1 2 3; do                 # the keychain now and then fails once among hundreds of files
+    codesign --force --deep -s "$SIGN_ID" "$APP" && break
+    [ "$try" = 3 ] && { echo "Signing failed; the installed app was not changed."; exit 1; }
+    sleep 2
+done
+codesign -v --strict "$APP" && echo "Signature valid ($([ "$SIGN_ID" = - ] && echo ad-hoc || echo "certificate"))."
 
 DEST="${DEST:-$HOME/Applications}"
 mkdir -p "$DEST"

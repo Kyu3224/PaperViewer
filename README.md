@@ -112,6 +112,17 @@ Paper (from a URL or from files). The sidebar shows Categories / Tags / Authors 
   it (or ⋯ by its title) to recolor, rename, delete or export it. Papers show a dot in
   the color of each collection they are in. An exported collection arrives as a collection.
 - **BibTeX** — right-click → Copy BibTeX, or the BibTeX format in the Export window.
+- **Highlights** — in the reader, select text and pick a color or ✎ Note…; rest the
+  pointer on a highlight to read its note, click it to edit, ✎ lists them all. Stored in the library database, never in
+  the PDF; not included in printouts or `.paperlib` exports.
+- **All Notes** — in the sidebar below Collections: notes on highlights and the papers' Notes,
+  grouped by paper and searchable; click one to go there, Copy takes the list as text.
+- **Backups** — the library database (tags, notes, highlights, collections, Claude
+  conversations; not the PDFs) is copied once a day to
+  `~/Library/Application Support/PaperLibrary/backups/auto`, the last 14 are kept.
+  File → Library Backup → Restore from Backup… goes back to one; the current state is saved first.
+- **Print** — ⌘P, File → Print…, right-click → Print…, or Print in the reader opens the
+  macOS print dialog for the paper.
 - **Find Duplicates** — File → Find Duplicates… lists papers that are in the library
   twice (same DOI, near-identical title, identical PDF); keep one and the others' tags,
   notes, collections and links are merged into it, their PDFs go to the Trash.

@@ -105,6 +105,19 @@ CREATE TABLE IF NOT EXISTS reader_state (
     updated_at REAL
 );
 
+-- text marked in the reader; the PDF file itself is never changed
+CREATE TABLE IF NOT EXISTS highlights (
+    id         INTEGER PRIMARY KEY,
+    paper_id   INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    page       INTEGER NOT NULL,       -- 0-based, where it starts
+    rects      TEXT NOT NULL,          -- JSON [[page, x0, y0, x1, y1], ...] in PDF coordinates
+    color      TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_highlights_paper ON highlights(paper_id);
+
 -- references Claude suggests reading after a paper
 CREATE TABLE IF NOT EXISTS next_reads (
     paper_id INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
@@ -224,6 +237,42 @@ class Library:
             " updated_at=excluded.updated_at",
             (paper_id, scroll, zoom, session_id, json.dumps(turns, ensure_ascii=False),
              time.time()))
+        self.conn.commit()
+
+    # ---- highlights ----------------------------------------------------
+    def highlights(self, paper_id):
+        """In reading order: by page, then in the order they were made."""
+        return [{**dict(r), "rects": _json_or(r["rects"], [])} for r in self.conn.execute(
+            "SELECT * FROM highlights WHERE paper_id=? ORDER BY page, id", (paper_id,))]
+
+    def all_highlights(self, with_note_only=False):
+        """Highlights of every paper, with its title; in reading order within a paper."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT h.id, h.paper_id, h.page, h.color, h.text, h.note, h.created_at, "
+            "COALESCE(NULLIF(p.title,''), p.filename) AS title "
+            "FROM highlights h JOIN papers p ON p.id = h.paper_id "
+            + ("WHERE h.note <> '' " if with_note_only else "") + "ORDER BY h.paper_id, h.page, h.id")]
+
+    def papers_with_notes(self):
+        return self.conn.execute(
+            "SELECT id, COALESCE(NULLIF(title,''), filename) AS title, notes, added_at "
+            "FROM papers WHERE TRIM(COALESCE(notes,'')) <> ''").fetchall()
+
+    def add_highlight(self, paper_id, rects, color, text, note=""):
+        cur = self.conn.execute(
+            "INSERT INTO highlights(paper_id, page, rects, color, text, note, created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (paper_id, rects[0][0], json.dumps(rects), color, text, note, time.time()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_highlight(self, highlight_id, color=None, note=None):
+        self.conn.execute("UPDATE highlights SET color=COALESCE(?,color), note=COALESCE(?,note) "
+                          "WHERE id=?", (color, note, highlight_id))
+        self.conn.commit()
+
+    def delete_highlight(self, highlight_id):
+        self.conn.execute("DELETE FROM highlights WHERE id=?", (highlight_id,))
         self.conn.commit()
 
     def get_meta(self, key, default=None):
@@ -693,7 +742,7 @@ class Library:
 
     def merge_papers(self, keep_id, other_id):
         """Before `other_id` (a duplicate) is removed: give `keep_id` its tags, notes, further
-        categories, favorite, rating, links, collections and relations, where `keep_id` lacks them."""
+        categories, favorite, rating, links, collections, highlights and relations, where `keep_id` lacks them."""
         keep, other = self.get_paper(keep_id), self.get_paper(other_id)
         if not keep or not other:
             return
@@ -716,6 +765,10 @@ class Library:
             "INSERT OR IGNORE INTO collection_papers(collection_id, paper_id, added_at) "
             "SELECT collection_id, ?, added_at FROM collection_papers WHERE paper_id=?",
             (keep_id, other_id))
+        # another version of the PDF: the text and notes move over, the positions would be wrong
+        same = keep["file_size"] and keep["file_size"] == other["file_size"]
+        self.conn.execute("UPDATE highlights SET paper_id=?" + ("" if same else ", rects='[]'")
+                          + " WHERE paper_id=?", (keep_id, other_id))
         for col, oth in (("src_id", "dst_id"), ("dst_id", "src_id")):
             self.conn.execute(
                 f"INSERT OR IGNORE INTO relations(src_id, dst_id, kind) "

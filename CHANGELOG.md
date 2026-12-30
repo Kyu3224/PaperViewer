@@ -4,6 +4,24 @@ Versions follow [Semantic Versioning](https://semver.org): MAJOR.MINOR.PATCH.
 The version lives in `paperlib/__init__.py` (`__version__`) and is stamped
 into the app's Info.plist by `build_app.sh`.
 
+## 1.6.0 — 2026-12-30
+
+- **Highlights and notes** in the reader: select text and pick a color, or ✎ Note… to
+  write something about it. Rest the pointer on a highlight to read its note, click it
+  to edit; ✎ in the header lists all of them, and "Copy to notes" puts them into the
+  paper's Notes. They are kept in the library database: the PDF file is not changed
+  (and prints without them).
+- **All Notes** in the sidebar, below Collections: the notes of every paper in one list,
+  with search. Click one to open the paper at that place; "All highlights" also lists
+  the ones without a note.
+- **Automatic backup** of the library database, once a day, the last 14 kept. File →
+  Library Backup: back up now, restore, or show the backups in Finder.
+- **Print** a paper: ⌘P, File → Print…, right-click → Print…, or the Print button in
+  the reader. Opens the macOS print dialog.
+- **Add Paper stays open** after saving, so you can paste the next link or drop more
+  PDFs right away. Press Done to go back, or "Show in library" to see the new paper.
+  Papers added from Discover or Read Next still take you on as before.
+
 ## 1.5.1 — 2026-12-20
 
 - PaperLibrary is now licensed under the **GNU AGPL-3.0** (see LICENSE), the license of

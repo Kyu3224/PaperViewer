@@ -12,7 +12,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
 from . import db, scanner, config, enrich, importer, discover, theme, figures, claude_suggest
-from . import bibtex, categories, filedrop, labs, links, organize, share
+from . import backup, bibtex, categories, filedrop, labs, links, nativepdf, organize, share
+from . import notesview
 from .nextview import NextView
 from .sortview import SortView
 from .reader import ReaderView
@@ -106,6 +107,68 @@ class App(ttk.Frame):
         self.update_status()
         self.open_home()
         self.after(1500, self.fill_links)
+        self._backup_msgs = queue.Queue()
+        self._backup_jobs = [self.after(4000, self._auto_backup)]
+
+    # ---- backups of the database ----
+    def _auto_backup(self):
+        """One backup a day, checked hourly."""
+        backup.run_in_background(self.lib.db_path, self._backup_msgs.put)
+        self._backup_jobs = [self.after(5000, self._backup_result),
+                             self.after(backup.CHECK_EVERY * 1000, self._auto_backup)]
+
+    def destroy(self):
+        for job in self._backup_jobs:            # another library may take this one's place
+            self.after_cancel(job)
+        super().destroy()
+
+    def _backup_result(self):
+        if not self._backup_msgs.empty():
+            self.status_var.set(f"⚠ Automatic backup failed: {self._backup_msgs.get()}")
+
+    def backup_now(self):
+        try:
+            path = backup.run(self.lib.db_path, force=True)
+        except (backup.BackupError, OSError) as e:
+            messagebox.showwarning("No backup made", str(e), parent=self.winfo_toplevel())
+            return
+        self.status_var.set(f"Backed up: {os.path.basename(path)}")
+
+    def restore_backup(self):
+        from tkinter import filedialog
+        top = self.winfo_toplevel()
+        if getattr(self, "_scanning", False) or getattr(self, "_enriching", False):
+            messagebox.showinfo("Busy", "Wait until the current scan or update has finished.",
+                                parent=top)
+            return
+        path = filedialog.askopenfilename(parent=top, title="Choose a backup",
+                                          initialdir=backup.folder(),
+                                          filetypes=[("PaperLibrary backup", "*.db")])
+        if path:
+            self._restore_from(path)
+
+    def _restore_from(self, path):
+        top = self.winfo_toplevel()
+        try:
+            n = backup.paper_count(path)
+            if not messagebox.askyesno(
+                    "Restore this backup?", f"{os.path.basename(path)}: {n} papers.\n\n"
+                    "Tags, notes, highlights, collections and Claude conversations go back to that "
+                    "day. Your PDF files are not touched, and the current state is saved first.",
+                    parent=top):
+                return
+            if self._view in ("reader", "add"):
+                self.open_home()                     # saves what is open there first
+            self._link_again = True                  # stops this library's link search
+            keep = backup.restore(self.lib, path)
+        except (backup.BackupError, OSError) as e:
+            messagebox.showwarning("Not restored", str(e), parent=top)
+            return
+        old, root = self.lib, self.lib.root
+        app = open_library(top, root)
+        self.destroy()
+        old.close()
+        app.status_var.set(f"Restored {os.path.basename(path)}. Before: {os.path.basename(keep)}")
 
     def open_home(self):
         if self._add_view is not None:
@@ -116,6 +179,16 @@ class App(ttk.Frame):
         else:
             self._home_view.refresh()
         self._show_view("home")
+
+    def open_notes(self):
+        """Notes and highlights of all papers."""
+        if self._add_view is not None:
+            self.close_add_view(go_back=False)
+        self.side.select("notes")
+        if self._notes_view is None:
+            self._notes_view = notesview.NotesView(self._mid, self)
+        self._show_view("notes")
+        self._notes_view.refresh()              # after leaving the reader saved an open note
 
     # ------------------------------------------------------------------
     def _build_style(self):
@@ -198,6 +271,7 @@ class App(ttk.Frame):
         self._home_view = None
         self._sort_view = None
         self._next_view = None
+        self._notes_view = None
         self._view = "library"
         self._add_return = "library"
         libview = ttk.Frame(mid); libview.pack(fill="both", expand=True)
@@ -574,6 +648,14 @@ class App(ttk.Frame):
         file.add_command(label="Add Selected to Collection…", command=self.collect_selected,
                          accelerator="Cmd+K")
         file.add_command(label="Find Duplicates…", command=self.find_duplicates)
+        file.add_separator()
+        bak = tk.Menu(file, tearoff=0)
+        bak.add_command(label="Back Up Now", command=self.backup_now)
+        bak.add_command(label="Restore from Backup…", command=self.restore_backup)
+        bak.add_command(label="Show Backups in Finder", command=lambda: open_path(backup.folder()))
+        file.add_cascade(label="Library Backup", menu=bak)
+        file.add_separator()
+        file.add_command(label="Print…", command=self.print_current, accelerator="Cmd+P")
         menubar.add_cascade(label="File", menu=file)
         view = tk.Menu(menubar, tearoff=0)
         view.add_checkbutton(label="Sidebar", variable=self._side_shown,
@@ -628,6 +710,8 @@ class App(ttk.Frame):
             top.bind_all(seq, lambda e: self.collect_selected())
         for seq in ("<Command-e>", "<Command-E>"):
             top.bind_all(seq, lambda e: self.export_papers())
+        for seq in ("<Command-p>", "<Command-P>"):
+            top.bind_all(seq, lambda e: self.print_current())
         top.bind_all("<Command-Shift-O>", lambda e: self.import_papers())
         top.bind_all("<Command-Shift-o>", lambda e: self.import_papers())
         # a .paperlib file opened from Finder; ones opened while the app was starting wait in
@@ -749,6 +833,7 @@ class App(ttk.Frame):
                     ("Collections", [(f"col::{cid}", "▣", name, n or None, color)
                                      for cid, name, n, color in self.lib.collections()]
                      + [("newcol", "＋", "New Collection", None)]),
+                    ("Notes", [("notes", "✎", "All Notes", notesview.count(self.lib) or None)]),
                     ("::tabs", [("cat", "Categories"), ("tag", "Tags"), ("auth", "Authors")],
                      tab)]
         if tab == "tag":
@@ -799,6 +884,9 @@ class App(ttk.Frame):
             return
         if sel == "discover":
             self.open_discover()
+            return
+        if sel == "notes":
+            self.open_notes()
             return
         if sel == "add":
             self.add_from_url()
@@ -1244,7 +1332,8 @@ class App(ttk.Frame):
         if self.current_id:
             self.open_reader(self.current_id)
 
-    def open_reader(self, pid):
+    def open_reader(self, pid, mark_id=None):
+        """`mark_id`: a highlight to start at."""
         p = self.lib.get_paper(pid)
         if not p or not os.path.exists(p["abspath"]):
             messagebox.showwarning("Not found", "The PDF file is missing on disk.")
@@ -1253,7 +1342,7 @@ class App(ttk.Frame):
             self._reader_view.destroy()
         else:
             self._reader_return = self._view if self._view != "reader" else "library"
-        self._reader_view = ReaderView(self._mid, self, p)
+        self._reader_view = ReaderView(self._mid, self, p, mark_id)
         self._show_view("reader")
 
     def open_next(self, pid):
@@ -1294,6 +1383,8 @@ class App(ttk.Frame):
         back = getattr(self, "_reader_return", "library")
         if back == "home":
             self.open_home()
+        elif back == "notes":
+            self.open_notes()
         elif back == "discover" and self._discover_view is not None:
             self._show_view("discover")
         elif back == "add" and self._add_view is not None:
@@ -1310,7 +1401,54 @@ class App(ttk.Frame):
             if not self._side_shown.get():       # the search field lives in the sidebar
                 self.toggle_sidebar(True)
             self._search_entry.focus_set()
+        elif self._view == "notes":
+            self._notes_view.find_ent.focus_set()
         return "break"
+
+    def print_current(self):
+        """⌘P: the paper in the reader, else the one selected in the library."""
+        if self._view == "reader" and self._reader_view is not None:
+            self.print_paper(self._reader_view.pid)
+        elif self._view == "library":
+            sel = self.selected_ids()
+            if len(sel) == 1:
+                self.print_paper(sel[0])
+            else:
+                self.status_var.set("Select one paper to print.")
+
+    def print_paper(self, pid):
+        """Show the macOS print dialog for a paper."""
+        if getattr(self, "_print_loading", False):
+            return
+        p = self.lib.get_paper(pid)
+        if not p or not os.path.exists(p["abspath"]):
+            messagebox.showwarning("Not found", "The PDF file is missing on disk.")
+            return
+        if not nativepdf.available(self):            # no PDFKit: print from the system viewer
+            open_path(p["abspath"])
+            return
+        self._print_loading = True
+        box = queue.Queue()
+
+        def read():                                  # may have to come from iCloud first
+            try:
+                with open(p["abspath"], "rb") as f:
+                    box.put((f.read(), None))
+            except OSError as e:
+                box.put((None, str(e)))
+
+        def wait():
+            if box.empty():
+                self.after(80, wait)
+                return
+            self._print_loading = False
+            data, error = box.get()
+            if error is None:
+                error = nativepdf.print_pdf(self, data, p["title"] or p["filename"])
+            if error:
+                messagebox.showwarning("Cannot print", error, parent=self.winfo_toplevel())
+        threading.Thread(target=read, daemon=True).start()
+        self.after(20, wait)
 
     def open_current_external(self):
         if not self.current_id:
@@ -1393,6 +1531,7 @@ class App(ttk.Frame):
         m.add_command(label="Read", command=lambda: self._open_row(pid))
         m.add_command(label="✦ Read Next (from References)…", command=lambda: self.open_next(pid))
         m.add_command(label="Open in Preview", command=self.open_current_external)
+        m.add_command(label="Print…", command=lambda: self.print_paper(pid))
         m.add_command(label="Show in Finder", command=self.reveal_current)
         for key, label in (("page_url", "Open Project Page"), ("code_url", "Open GitHub")):
             if paper.get(key):
@@ -1968,7 +2107,7 @@ class App(ttk.Frame):
         views = {"library": self._libview, "discover": self._discover_view,
                  "add": self._add_view, "reader": self._reader_view,
                  "home": self._home_view, "sort": self._sort_view,
-                 "next": self._next_view}
+                 "next": self._next_view, "notes": self._notes_view}
         for n, v in views.items():
             if n != name and v is not None and v.winfo_manager():
                 v.pack_forget()
@@ -2136,6 +2275,7 @@ class AddPaperView(ttk.Frame):
         self._title_hint = title_hint
         self._key = key                    # Discover row (arXiv id) being added
         self._abstract_hint = abstract_hint
+        self._last_saved = None            # id of the paper saved last in this view
 
         head = ttk.Frame(self, padding=(24, 18, 18, 14)); head.pack(fill="x")
         ttk.Label(head, text="Add Paper", style="H1.TLabel").pack(anchor="w")
@@ -2192,7 +2332,10 @@ class AddPaperView(ttk.Frame):
         self.save_btn = ttk.Button(btns, text="Save to library", command=self._save,
                                    state="disabled", style="Accent.TButton")
         self.save_btn.pack(side="left")
-        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="left", padx=(8, 0))
+        self.close_btn = ttk.Button(btns, text="Cancel", command=self._cancel)
+        self.close_btn.pack(side="left", padx=(8, 0))
+        self.show_btn = ttk.Button(btns, text="Show in library",      # after the first save
+                                   command=lambda: self.app.goto_paper(self._last_saved))
         self._btns = btns
         frm.columnconfigure(1, weight=1)
 
@@ -2201,7 +2344,7 @@ class AddPaperView(ttk.Frame):
         ttk.Label(frm, text="PDF LINK  (direct .pdf, arXiv abs/pdf, OpenReview forum)",
                   style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         self.url_var = tk.StringVar(value=self._prefill or self._clipboard_url())
-        url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
+        self.url_ent = url_ent = ttk.Entry(frm, textvariable=self.url_var, width=70)
         url_ent.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
         url_ent.bind("<Return>", lambda e: self._fetch())
         self.fetch_btn = ttk.Button(frm, text="Fetch", command=self._fetch)
@@ -2222,7 +2365,7 @@ class AddPaperView(ttk.Frame):
 
     def _fetch(self):
         url = self.url_var.get().strip()
-        if not url:
+        if not url or self.fetch_btn.instate(["disabled"]):    # Return while still fetching
             return
         if self.pending:                      # re-fetch: drop the old download
             importer.discard(self.pending)
@@ -2521,9 +2664,42 @@ class AddPaperView(ttk.Frame):
             return
         self._saved(pid, p)
 
+    def _clear_form(self):
+        self.pending = None
+        for v in (self.title_var, self.cat_var, self.tags_var, self.file_var):
+            v.set("")
+        self.also.set([])
+        self.auth_lbl.config(text="")
+        for w in self.sugg_frame.winfo_children():
+            w.destroy()
+        self.save_btn.config(state="disabled")
+
+    def _stay_open(self):
+        """Something was saved: refresh the app around this view, which stays for the next paper."""
+        app = self.app
+        app.refresh_sidebar()
+        app.reload_list()
+        app.update_status()
+        app.fill_links()
+        names = app.lib.category_names()
+        self.cat_box.config(values=names)
+        self.also.set_names(names)
+        self.close_btn.config(text="Done")
+        if not self.show_btn.winfo_manager():
+            self.show_btn.pack(side="left", padx=(8, 0))
+
     def _saved(self, pid, p):
         self.pending = None
+        self._last_saved = pid
         to_next = self.app._add_return == "next" and self.app._next_view is not None
+        if not self._prefill and not to_next:    # opened by the user: ready for the next link
+            self._clear_form()
+            self._stay_open()
+            self.url_var.set("")
+            self.url_ent.focus_set()
+            self.status.set(f"✓ Added to {p.category}/: {p.title}\nPaste another link to add "
+                            "one more, or press Done.")
+            return
         self.app.close_add_view(go_back=to_next)
         self.app.refresh_sidebar()
         if to_next:                              # back to the list of suggestions
@@ -2561,7 +2737,6 @@ class AddFileView(AddPaperView):
         self._lock = threading.Lock()
         self._closed = False
         self._running = 0
-        self._last_saved = None
         self._drop = None
         super().__init__(parent, app)
         self.save_all_btn = ttk.Button(self._btns, text="Save all ready", command=self._save_all)
@@ -2750,14 +2925,7 @@ class AddFileView(AddPaperView):
         if item["state"] == "ready":
             self._show(item["pending"])
             return
-        self.pending = None
-        for v in (self.title_var, self.cat_var, self.tags_var, self.file_var):
-            v.set("")
-        self.also.set([])
-        self.auth_lbl.config(text="")
-        for w in self.sugg_frame.winfo_children():
-            w.destroy()
-        self.save_btn.config(state="disabled")
+        self._clear_form()
         name = os.path.basename(item["path"])
         self.status.set({"error": "⚠ ", "saved": "✓ Saved: "}.get(item["state"], "")
                         + (name if item["state"] == "saved" else f"{name} — {item['msg']}"))
@@ -2808,20 +2976,13 @@ class AddFileView(AddPaperView):
         self._after_save(f"Added {saved} paper{'' if saved == 1 else 's'}")
 
     def _after_save(self, text):
-        app = self.app
-        app.refresh_sidebar()
-        app.update_status()
-        app.fill_links()
-        names = app.lib.category_names()
-        self.cat_box.config(values=names)
-        self.also.set_names(names)
-        if self._last_saved and all(i["state"] == "saved" for i in self.items):
-            pid = self._last_saved
-            app.close_add_view(go_back=False)
-            app.goto_paper(pid)
-            app.status_var.set(text)
-            return
+        if self._last_saved:
+            self._stay_open()
         self._update_save_all()
+        if all(i["state"] == "saved" for i in self.items):
+            self._clear_form()
+            self.status.set(f"✓ {text}\nDrop more PDFs to add them, or press Done.")
+            return
         if self.pending is None:
             self._pick_next()
         else:

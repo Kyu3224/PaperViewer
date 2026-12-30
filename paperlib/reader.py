@@ -10,7 +10,7 @@ from tkinter import ttk
 
 import fitz
 
-from . import claude_chat, nativepdf, theme
+from . import claude_chat, highlights, nativepdf, theme
 from .theme import P, RoundButton
 
 GAP = 14                       # px between pages
@@ -29,8 +29,9 @@ def _png_b64(pix):
 
 
 class ReaderView(ttk.Frame):
-    def __init__(self, parent, app, paper):
+    def __init__(self, parent, app, paper, mark_id=None):
         super().__init__(parent)
+        self._go_first = mark_id               # highlight to start at instead of the last position
         self.app, self.paper = app, paper
         self.pid = paper["id"]
         self.state = app.lib.get_reader_state(self.pid)
@@ -50,10 +51,13 @@ class ReaderView(ttk.Frame):
         self._drag_job = None
         self._attach = None                    # selection/page attached to the next question
         self._hits, self._hit_i = [], -1       # search hits [(page, Rect)]
+        self.marks = app.lib.highlights(self.pid)      # saved highlights
         self._restored_scroll = False
         self.native = None                     # NativePDF when PDFKit is used
         self.canvas = None
         self._tick = 0
+        self._hover = None                     # highlight under the pointer at the last look
+        self._note_tip = None                  # its note (canvas mode)
 
         # ---- header ----
         head = ttk.Frame(self, padding=(14, 10, 14, 8)); head.pack(fill="x")
@@ -65,8 +69,12 @@ class ReaderView(ttk.Frame):
         self.chat_btn = RoundButton(head, "✦ Claude", command=self.toggle_chat, kind="accent",
                                     height=28, padx=11, tooltip="Show/hide the Claude panel")
         self.chat_btn.pack(side="right")
+        RoundButton(head, "✎", command=self.toggle_highlights, height=28, padx=10,
+                    tooltip="Highlights and notes").pack(side="right", padx=(0, 6))
         RoundButton(head, "Preview", command=self._open_external, height=28, padx=11,
                     tooltip="Open in Preview").pack(side="right", padx=(0, 6))
+        RoundButton(head, "Print", command=lambda: app.print_paper(self.pid), height=28, padx=11,
+                    tooltip="Print (⌘P)").pack(side="right", padx=(0, 6))
         self.fav_btn = RoundButton(head, "★" if paper.get("favorite") else "☆",
                                    command=self._toggle_fav, height=28, padx=10,
                                    tooltip="Favorite")
@@ -99,6 +107,10 @@ class ReaderView(ttk.Frame):
                                 ("✦ Explain", self._explain_sel, "accent")):
             RoundButton(self.selbar, text, command=cmd, kind=kind, bg=P["panel"], height=24,
                         padx=10, font=theme.F["small"]).pack(side="right", padx=(4, 0))
+        RoundButton(self.selbar, "✎ Note…", command=self._note_sel, bg=P["panel"], height=24,
+                    padx=10, font=theme.F["small"], tooltip="Highlight and write a note"
+                    ).pack(side="right", padx=(4, 0))
+        highlights.swatches(self.selbar, self.add_mark, P["panel"]).pack(side="right", padx=(8, 4))
         self.sel_lbl.pack(side="left", fill="x", expand=True)
 
         # ---- body: PDF | chat ----
@@ -113,6 +125,8 @@ class ReaderView(ttk.Frame):
         self.chat = self._build_chat(self.split)
         self.split.add(self.chat, weight=2)
         self._build_grip()
+        self.hl_panel = highlights.HighlightsPanel(self.chat, self)    # placed over the chat
+        self._hl_shown = False
         self._chat_shown = app.lib.get_meta("reader_chat", "1") != "0"
         if not self._chat_shown:
             self.split.forget(self.chat)
@@ -149,6 +163,9 @@ class ReaderView(ttk.Frame):
         if nativepdf.available(self.left):
             try:
                 self.native = nativepdf.NativePDF(self.left, data, bg=P["sidebar"])
+                for m in self.marks:
+                    self.native.set_mark(m["id"], m["rects"], highlights.HEX.get(
+                        m["color"], highlights.COLORS[0][1]))
                 self.after(120, self._restore_native)
             except Exception:
                 self.native = None
@@ -156,6 +173,9 @@ class ReaderView(ttk.Frame):
             self._build_canvas()
             self.update_idletasks()
             self._layout()
+            if self._go_first is not None:       # again after each resize while the view opens
+                self.go_to_mark(self._go_first)
+                self.after(1000, lambda: setattr(self, "_go_first", None))
         self._restore_chat()
 
     def _restore_native(self):
@@ -164,12 +184,17 @@ class ReaderView(ttk.Frame):
             return
         n.set_zoom(self.state.get("zoom") or 0)
         n.go_to_fraction(self.state.get("scroll") or 0)
+        if self._go_first is not None:
+            self.go_to_mark(self._go_first)
 
     def _native_tick(self):
         """Page label and selection bar, a few times a second."""
         n = self.native
         self.page_var.set(f"Page {n.current_index() + 1} / {n.page_count()}")
+        clicked = n.clicked_mark()
         text, i = n.selection()
+        if clicked is not None and not text:
+            self.show_highlights(clicked)
         if text:
             if not self._sel or self._sel.get("text") != text:
                 self._sel = {"mode": "text", "page": i, "text": text}
@@ -223,6 +248,11 @@ class ReaderView(ttk.Frame):
         except queue.Empty:
             pass
         self._tick += 1
+        if self._tick % 2 == 0 and self.doc is not None:
+            try:
+                self._hover_tick()
+            except Exception:
+                pass
         if self.native is not None and self._tick % 4 == 0:
             try:
                 self._native_tick()
@@ -307,7 +337,8 @@ class ReaderView(ttk.Frame):
         self.canvas.tag_raise("popup")
 
     def _highlights(self, i):
-        out = []
+        out = [([self._to_fitz(i, q) for q in m["rects"] if q[0] == i], highlights.rgb(m["color"]))
+               for m in self.marks if any(q[0] == i for q in m["rects"])]
         hits = [r for k, (p, r) in enumerate(self._hits) if p == i and k != self._hit_i]
         if hits:
             out.append((hits, HIT_COLOR))
@@ -333,9 +364,15 @@ class ReaderView(ttk.Frame):
             self._last_w = e.width
             if self.doc:
                 frac = self.canvas.yview()[0]
-                self.after_idle(lambda: (self._layout(), self.canvas.yview_moveto(frac)))
+                self.after_idle(self._relayout, frac)
         else:
             self._schedule_render()
+
+    def _relayout(self, frac):
+        self._layout()
+        self.canvas.yview_moveto(frac)
+        if self._go_first is not None:
+            self.go_to_mark(self._go_first)
 
     def _set_zoom(self, z):
         self._zoom = min(4.0, max(0.4, z))
@@ -519,6 +556,9 @@ class ReaderView(ttk.Frame):
         if kind == "text":
             RoundButton(f, "Copy", bg=P["panel"], height=26, padx=10, font=theme.F["small"],
                         command=self._copy).pack(side="left", padx=(4, 0))
+            highlights.swatches(f, self.add_mark, P["panel"]).pack(side="left", padx=(6, 0))
+            RoundButton(f, "✎ Note…", bg=P["panel"], height=26, padx=10, font=theme.F["small"],
+                        command=self._note_sel).pack(side="left", padx=(4, 0))
         self._popup = f
         self.canvas.create_window(cx + 8, cy + 12, anchor="nw", window=f, tags="popup")
 
@@ -584,6 +624,8 @@ class ReaderView(ttk.Frame):
         self.attach_lbl.config(text=f"📎 {label}" + (f': "{_short(text, 50)}"' if text else
                                                      " (image)"))
         self.attach_row.pack(side="bottom", fill="x", padx=12, before=self._bottom)
+        if self._hl_shown:
+            self.hide_highlights()
         if not self._chat_shown:
             self.toggle_chat()
         self.input.focus_set()
@@ -591,6 +633,194 @@ class ReaderView(ttk.Frame):
     def _clear_attach(self):
         self._attach = None
         self.attach_row.pack_forget()
+
+    # ----------------------------------------------------------- highlights
+    def _to_fitz(self, i, q):
+        """[page, x0, y0, x1, y1] in PDF coordinates -> fitz.Rect on page i, before its rotation
+        (as fitz gives words and takes annotations)."""
+        return (fitz.Rect(q[1:]) * self.doc[i].transformation_matrix).normalize()
+
+    def _from_fitz(self, i, r):
+        r = (fitz.Rect(r) * ~self.doc[i].transformation_matrix).normalize()
+        return [i] + [round(v, 2) for v in r]
+
+    def mark(self, mark_id):
+        return next((m for m in self.marks if m["id"] == mark_id), None)
+
+    def add_mark(self, color):
+        """Highlight the selection and save it; returns its id."""
+        s = self._sel
+        if self.native:
+            text, rects = self.native.selection()[0], self.native.selection_rects()
+        elif s and s["mode"] == "text" and s.get("rects"):
+            text, rects = s.get("text"), [self._from_fitz(s["page"], r) for r in s["rects"]]
+        else:
+            return None
+        if not text or not rects:
+            return None
+        old = next((m for m in self.marks if m["rects"] == rects), None)
+        if old:                                  # the same text again: only the color changes
+            mark_id = old["id"]
+            self.recolor_mark(mark_id, color)
+        else:
+            mark_id = self.app.lib.add_highlight(self.pid, rects, color, text.strip())
+            self._marks_changed(mark_id)
+        self._sel = None
+        self._hide_popup()
+        if self.native:
+            self.native.clear_selection()
+        else:
+            self._rerender_all()
+        return mark_id
+
+    def _marks_changed(self, mark_id):
+        """Read the highlights again after one was added, changed or deleted, and redraw it."""
+        before = self.mark(mark_id)
+        self.marks = self.app.lib.highlights(self.pid)
+        m = self.mark(mark_id)
+        if self.native:
+            if m:
+                self.native.set_mark(mark_id, m["rects"], highlights.HEX[m["color"]])
+            else:
+                self.native.drop_mark(mark_id)
+        elif self.canvas is not None:
+            for i in {q[0] for q in (m or before or {"rects": []})["rects"]} & set(self._imgs):
+                self._render_page(i)
+        self.hl_panel.refresh()
+        self.app.refresh_sidebar()              # number of notes
+
+    def recolor_mark(self, mark_id, color):
+        self.app.lib.update_highlight(mark_id, color=color)
+        self._marks_changed(mark_id)
+
+    def set_mark_note(self, mark_id, note):
+        m = self.mark(mark_id)
+        if m and m["note"] != note:
+            self.app.lib.update_highlight(mark_id, note=note)
+            m["note"] = note
+            self.hl_panel.refresh()
+            self.app.refresh_sidebar()
+
+    def delete_mark(self, mark_id):
+        if self.hl_panel.editing == mark_id:
+            self.hl_panel.close_editor()
+        self.app.lib.delete_highlight(mark_id)
+        self._marks_changed(mark_id)
+
+    def go_to_mark(self, mark_id):
+        m = self.mark(mark_id)
+        if not m or not self.doc:
+            return
+        first = m["rects"][0] if m["rects"] else None
+        if self.native:
+            self.native.go_to(m["page"], first and first[4])
+        elif m["page"] < len(self._pages):
+            _x, y0, w, _h = self._pages[m["page"]]
+            z = w / self.doc[m["page"]].rect.width
+            box = first and self._to_fitz(m["page"], first) * self.doc[m["page"]].rotation_matrix
+            top = box.normalize().y0 * z if first else 0
+            height = float(self.canvas.cget("scrollregion").split()[3])
+            self.canvas.yview_moveto(max(0, (y0 + top - 80) / height))
+            self._schedule_render()
+
+    # note of the highlight under the pointer
+    def _hover_tick(self):
+        if self.native:
+            mark_id, box = self.native.hovered_mark()
+        else:
+            mark_id, box = self._hovered_on_canvas()
+        m = self.mark(mark_id) if mark_id is not None else None
+        rested, self._hover = mark_id == self._hover, mark_id     # not while just passing over
+        if m is None or not m["note"] or not rested:
+            self._hide_note()
+        elif self.native:
+            self.native.show_note(m["note"], box, P["text"], P["bg"])
+        else:
+            self._show_note_on_canvas(m["note"], box)
+
+    def _hide_note(self):
+        if self.native:
+            self.native.hide_note()
+        if self._note_tip is not None:
+            self._note_tip.destroy()
+            self._note_tip = None
+
+    def _hovered_on_canvas(self):
+        """(highlight id, its box in canvas window pixels) or (None, None)."""
+        c = self.canvas
+        x, y = c.winfo_pointerxy()
+        if c.winfo_containing(x, y) is not c or self._popup_open():
+            return None, None
+        cx, cy = c.canvasx(x - c.winfo_rootx()), c.canvasy(y - c.winfo_rooty())
+        i, pt = self._to_page(cx, cy)
+        if i is None:
+            return None, None
+        x0, y0, w, _h = self._pages[i]
+        page = self.doc[i]
+        z = w / page.rect.width
+        for m in reversed(self.marks):
+            for q in m["rects"]:
+                if q[0] != i:
+                    continue
+                r = (self._to_fitz(i, q) * page.rotation_matrix).normalize()
+                if r.contains(pt):
+                    dx, dy = x0 - c.canvasx(0), y0 - c.canvasy(0)
+                    return m["id"], (r.x0 * z + dx, r.y0 * z + dy, r.x1 * z + dx, r.y1 * z + dy)
+        return None, None
+
+    def _popup_open(self):
+        return getattr(self, "_popup", None) is not None
+
+    def _show_note_on_canvas(self, text, box):
+        c = self.canvas
+        if self._note_tip is None:
+            self._note_tip = tk.Label(c, bg=P["text"], fg=P["bg"], font=theme.F["body"],
+                                      justify="left", padx=10, pady=7)
+        t = self._note_tip
+        t.config(text=text, wraplength=max(80, min(340, c.winfo_width() - 60)))
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        y = box[3] + 6
+        if y + h > c.winfo_height() - 4:             # no room below
+            y = max(4, box[1] - h - 6)
+        t.place(x=max(6, min(box[0], c.winfo_width() - w - 6)), y=y)
+
+    def _note_sel(self):
+        mark_id = self.add_mark("yellow")
+        if mark_id is not None:
+            self.show_highlights(mark_id)
+
+    def show_highlights(self, edit=None):
+        if not self._chat_shown:
+            self.toggle_chat()
+        self._hl_shown = True
+        self.hl_panel.place(x=8, y=0, relwidth=1, width=-8, relheight=1)   # beside the grip
+        self.hl_panel.lift()
+        if edit is not None:
+            self.hl_panel.edit(edit)
+
+    def hide_highlights(self):
+        self.hl_panel.finish()
+        self._hl_shown = False
+        self.hl_panel.place_forget()
+
+    def toggle_highlights(self):
+        if self._hl_shown and self._chat_shown:
+            self.hide_highlights()
+        else:
+            self.show_highlights()
+
+    def highlights_to_notes(self):
+        self.hl_panel.keep_typed()
+        if not self.marks:
+            self.hl_panel.info.config(text="No highlights yet.")
+            return
+        p = self.app.lib.get_paper(self.pid)
+        self.app.lib.update_paper(self.pid, notes=highlights.into_notes(p.get("notes"), self.marks))
+        self.app.lib.conn.commit()
+        if getattr(self.app, "current_id", None) == self.pid:
+            self.app.load_detail(self.pid)
+        self.hl_panel.info.config(text="✓ Highlights are in this paper's Notes.")
 
     # --------------------------------------------------------------- search
     def focus_find(self):
@@ -708,6 +938,9 @@ class ReaderView(ttk.Frame):
             w.bind("<Double-ButtonRelease-1>", lambda e: (release(e), reset(e)))
 
     def toggle_chat(self):
+        if self._chat_shown and self._hl_shown:     # the highlights are in front: show the chat
+            self.hide_highlights()
+            return
         self._chat_shown = not self._chat_shown
         if self._chat_shown:
             self.split.add(self.chat, weight=2)
@@ -869,6 +1102,8 @@ class ReaderView(ttk.Frame):
         s = self._ensure_session()
         if s.busy:
             return
+        if self._hl_shown:
+            self.hide_highlights()
         if not self._chat_shown:
             self.toggle_chat()
         first = s.session_id is None and not s.history
@@ -963,6 +1198,10 @@ class ReaderView(ttk.Frame):
         if self.turns and not self.turns[-1][1] and self._answer:
             self.turns[-1][1] = self._answer + "\n[stopped]"
         self._persist()
+        try:
+            self.hl_panel.keep_typed()              # a note that was still being typed
+        except Exception:
+            pass                                    # never block closing the reader
         if self.native:
             self.native.close()
             self.native = None
